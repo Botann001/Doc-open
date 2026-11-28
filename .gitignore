@@ -1,0 +1,23 @@
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+*/build/
+.kotlin/
+
+# Local SDK / machine-specific config
+local.properties
+
+# Android Studio / IntelliJ user state
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Keystores & logs
+*.jks
+*.keystore
+*.log
+captures/
+.cxx/
+.externalNativeBuild/
