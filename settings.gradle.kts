@@ -24,3 +24,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "DocOpen"
 include(":app")
+include(":engine-office")

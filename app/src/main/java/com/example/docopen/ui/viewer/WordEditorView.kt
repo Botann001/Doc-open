@@ -371,9 +371,8 @@ fun WordEditorView(
                                 OutlinedTextField(
                                     value = block.plainText,
                                     onValueChange = { newText ->
-                                        val templateRun = block.runs.firstOrNull() ?: TextRun(newText)
                                         editableBlocks[idx] = block.copy(
-                                            runs = listOf(templateRun.copy(text = newText))
+                                            runs = updateRunsPreservingSpans(block.runs, newText)
                                         )
                                         hasChanges = true
                                     },
@@ -527,4 +526,83 @@ fun WordEditorView(
             }
         }
     }
+}
+
+/**
+ * Memperbarui teks paragraf tanpa menghapus format inline (bold/italic/warna) pada bagian
+ * awalan dan akhiran yang tidak ikut diedit.
+ */
+internal fun updateRunsPreservingSpans(oldRuns: List<TextRun>, newText: String): List<TextRun> {
+    if (oldRuns.isEmpty()) return listOf(TextRun(newText))
+    if (oldRuns.size == 1) return listOf(oldRuns[0].copy(text = newText))
+    val oldText = oldRuns.joinToString("") { it.text }
+    if (oldText == newText) return oldRuns
+    if (newText.isEmpty()) return listOf(oldRuns[0].copy(text = ""))
+
+    var prefixLen = 0
+    val maxPrefix = minOf(oldText.length, newText.length)
+    while (prefixLen < maxPrefix && oldText[prefixLen] == newText[prefixLen]) {
+        prefixLen++
+    }
+
+    var suffixLen = 0
+    val maxSuffix = minOf(oldText.length - prefixLen, newText.length - prefixLen)
+    while (suffixLen < maxSuffix &&
+        oldText[oldText.length - 1 - suffixLen] == newText[newText.length - 1 - suffixLen]
+    ) {
+        suffixLen++
+    }
+
+    val oldSuffixStart = oldText.length - suffixLen
+    val insertedMid = newText.substring(prefixLen, newText.length - suffixLen)
+
+    val prefixRuns = ArrayList<TextRun>()
+    val suffixRuns = ArrayList<TextRun>()
+    var styleAtEdit: TextRun? = null
+
+    var cursor = 0
+    for (run in oldRuns) {
+        val runStart = cursor
+        val runEnd = cursor + run.text.length
+        cursor = runEnd
+
+        if (styleAtEdit == null && prefixLen in runStart..runEnd && run.text.isNotEmpty()) {
+            styleAtEdit = run
+        }
+        if (runEnd <= prefixLen) {
+            prefixRuns.add(run)
+        } else if (runStart < prefixLen) {
+            prefixRuns.add(run.copy(text = run.text.substring(0, prefixLen - runStart)))
+        }
+
+        if (runStart >= oldSuffixStart) {
+            suffixRuns.add(run)
+        } else if (runEnd > oldSuffixStart) {
+            suffixRuns.add(run.copy(text = run.text.substring(oldSuffixStart - runStart)))
+        }
+    }
+
+    val result = ArrayList<TextRun>(prefixRuns.size + suffixRuns.size + 1)
+    result.addAll(prefixRuns)
+    if (insertedMid.isNotEmpty()) {
+        val tpl = styleAtEdit ?: prefixRuns.lastOrNull() ?: suffixRuns.firstOrNull() ?: oldRuns.first()
+        result.add(tpl.copy(text = insertedMid))
+    }
+    result.addAll(suffixRuns)
+    return mergeAdjacentIdenticalRuns(result)
+}
+
+private fun mergeAdjacentIdenticalRuns(runs: List<TextRun>): List<TextRun> {
+    if (runs.size <= 1) return runs
+    val merged = ArrayList<TextRun>(runs.size)
+    for (run in runs) {
+        if (run.text.isEmpty()) continue
+        val prev = merged.lastOrNull()
+        if (prev != null && prev.copy(text = "") == run.copy(text = "")) {
+            merged[merged.lastIndex] = prev.copy(text = prev.text + run.text)
+        } else {
+            merged.add(run)
+        }
+    }
+    return merged.ifEmpty { listOf(runs.first().copy(text = "")) }
 }

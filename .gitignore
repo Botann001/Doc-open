@@ -21,3 +21,10 @@ Thumbs.db
 captures/
 .cxx/
 .externalNativeBuild/
+
+# Kredensial signing rilis
+keystore.properties
+
+# Prebuilt LibreOfficeKit native binaries & Collabora assets (>100 MB, diunduh via scripts/fetch-lok-prebuilt.ps1)
+third_party/lok/
+.vscode/

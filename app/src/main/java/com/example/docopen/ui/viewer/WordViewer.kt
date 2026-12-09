@@ -81,6 +81,7 @@ import com.example.docopen.model.TabLeader
 import com.example.docopen.model.TextAlignMode
 import com.example.docopen.model.TextRun
 import com.example.docopen.model.WordBlock
+import com.example.docopen.model.splitWordBlocksIntoPages
 
 private enum class WordLayoutMode(val label: String) {
     PAGE_A4("Halaman A4"),
@@ -130,11 +131,11 @@ fun WordViewer(
     document: ParsedDocument.Word,
     searchQuery: String,
     showControls: Boolean,
+    modifier: Modifier = Modifier,
     isEditing: Boolean = false,
     onSaveWord: (ParsedDocument.Word) -> Unit = {},
     onSaveAsWord: (ParsedDocument.Word) -> Unit = {},
-    onCancelEdit: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onCancelEdit: () -> Unit = {}
 ) {
     if (isEditing) {
         WordEditorView(
@@ -153,11 +154,16 @@ fun WordViewer(
     var pageZoom by remember { mutableFloatStateOf(1f) }
     var pagePan by remember { mutableStateOf(Offset.Zero) }
 
-    val pages = remember(document.blocks) { splitIntoPages(document.blocks) }
-    val pageSettings = document.pageSettings
-    val footerHasPageNumber = remember(document.footerBlocks) {
-        document.footerBlocks.any { block ->
+    val pages = remember(document.blocks) { splitWordBlocksIntoPages(document.blocks) }
+    val pageSpecs = remember(document, pages) {
+        document.resolvePageSpecs(pages.map { it.startBlockIndex })
+    }
+    val anyFooterHasPageNumber = remember(document.footerBlocks, document.sections) {
+        fun List<WordBlock>.hasPageNum(): Boolean = any { block ->
             block is WordBlock.Paragraph && block.plainText.contains("{{PAGE_NUMBER}}")
+        }
+        document.footerBlocks.hasPageNum() || document.sections.any {
+            it.footerBlocks.hasPageNum() || it.firstPageFooterBlocks.hasPageNum()
         }
     }
 
@@ -284,13 +290,6 @@ fun WordViewer(
             ) {
                 val outerPad = 8.dp
                 val usableWidthDp = (maxWidth - outerPad * 2).value.coerceAtLeast(240f)
-                val a4Scale = usableWidthDp / pageSettings.pageWidthPt
-                val scaledMinPageHeight = (pageSettings.pageHeightPt * a4Scale).dp
-
-                val marginStart = (pageSettings.marginLeftPt * a4Scale).dp
-                val marginEnd = (pageSettings.marginRightPt * a4Scale).dp
-                val marginTop = (pageSettings.marginTopPt * a4Scale).dp
-                val marginBottom = (pageSettings.marginBottomPt * a4Scale).dp
 
                 val transformState = rememberTransformableState { zoomChange, panChange, _ ->
                     val newZoom = (pageZoom * zoomChange).coerceIn(1f, 3.5f)
@@ -332,7 +331,17 @@ fun WordViewer(
                                 translationY = pagePan.y
                             }
                     ) {
-                        itemsIndexed(pages) { pageIdx, pageBlocks ->
+                        itemsIndexed(pages) { pageIdx, pageSlice ->
+                            val pageSpec = pageSpecs[pageIdx]
+                            val secSettings = pageSpec.pageSettings
+                            val a4Scale = usableWidthDp / secSettings.pageWidthPt
+                            val scaledMinPageHeight = (secSettings.pageHeightPt * a4Scale).dp
+                            val marginStart = (secSettings.marginLeftPt * a4Scale).dp
+                            val marginEnd = (secSettings.marginRightPt * a4Scale).dp
+                            val marginTop = (secSettings.marginTopPt * a4Scale).dp
+                            val marginBottom = (secSettings.marginBottomPt * a4Scale).dp
+                            val pageBlocks = pageSlice.blocks
+
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -379,54 +388,55 @@ fun WordViewer(
                                             .heightIn(min = scaledMinPageHeight),
                                         verticalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        // Top margin + optional header
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(
-                                                    start = marginStart,
-                                                    end = marginEnd,
-                                                    top = (marginTop * 0.45f).coerceAtLeast(8.dp),
-                                                    bottom = (marginTop * 0.55f).coerceAtLeast(8.dp)
-                                                )
-                                        ) {
-                                            if (document.headerBlocks.isNotEmpty()) {
+                                        // Top group: top margin/header + top-aligned main page content
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(
+                                                        start = marginStart,
+                                                        end = marginEnd,
+                                                        top = (marginTop * 0.45f).coerceAtLeast(8.dp),
+                                                        bottom = (marginTop * 0.55f).coerceAtLeast(8.dp)
+                                                    )
+                                            ) {
+                                                if (pageSpec.headerBlocks.isNotEmpty()) {
+                                                    RenderBlocksList(
+                                                        blocks = pageSpec.headerBlocks,
+                                                        media = document.media,
+                                                        scale = a4Scale * 0.9f,
+                                                        defaultFontPt = secSettings.defaultFontSizePt,
+                                                        defaultFontFamily = secSettings.defaultFontFamily,
+                                                        searchQuery = searchQuery,
+                                                        paperTheme = paperTheme,
+                                                        a4Mode = true,
+                                                        pageNumberLabel = pageSpec.formattedPageNumber,
+                                                        totalPages = pages.size
+                                                    )
+                                                }
+                                            }
+
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(start = marginStart, end = marginEnd)
+                                            ) {
                                                 RenderBlocksList(
-                                                    blocks = document.headerBlocks,
+                                                    blocks = pageBlocks,
                                                     media = document.media,
-                                                    scale = a4Scale * 0.9f,
-                                                    defaultFontPt = pageSettings.defaultFontSizePt,
-                                                    defaultFontFamily = pageSettings.defaultFontFamily,
+                                                    scale = a4Scale,
+                                                    defaultFontPt = secSettings.defaultFontSizePt,
+                                                    defaultFontFamily = secSettings.defaultFontFamily,
                                                     searchQuery = searchQuery,
                                                     paperTheme = paperTheme,
                                                     a4Mode = true,
-                                                    pageNumber = pageIdx + 1,
+                                                    pageNumberLabel = pageSpec.formattedPageNumber,
                                                     totalPages = pages.size
                                                 )
                                             }
                                         }
 
-                                        // Main page content
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = marginStart, end = marginEnd)
-                                        ) {
-                                            RenderBlocksList(
-                                                blocks = pageBlocks,
-                                                media = document.media,
-                                                scale = a4Scale,
-                                                defaultFontPt = pageSettings.defaultFontSizePt,
-                                                defaultFontFamily = pageSettings.defaultFontFamily,
-                                                searchQuery = searchQuery,
-                                                paperTheme = paperTheme,
-                                                a4Mode = true,
-                                                pageNumber = pageIdx + 1,
-                                                totalPages = pages.size
-                                            )
-                                        }
-
-                                        // Bottom margin + optional footer
+                                        // Bottom margin + optional footer pinned to bottom of sheet
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -437,23 +447,23 @@ fun WordViewer(
                                                     bottom = (marginBottom * 0.55f).coerceAtLeast(8.dp)
                                                 )
                                         ) {
-                                            if (document.footerBlocks.isNotEmpty()) {
+                                            if (pageSpec.footerBlocks.isNotEmpty()) {
                                                 RenderBlocksList(
-                                                    blocks = document.footerBlocks,
+                                                    blocks = pageSpec.footerBlocks,
                                                     media = document.media,
                                                     scale = a4Scale * 0.9f,
-                                                    defaultFontPt = pageSettings.defaultFontSizePt,
-                                                    defaultFontFamily = pageSettings.defaultFontFamily,
+                                                    defaultFontPt = secSettings.defaultFontSizePt,
+                                                    defaultFontFamily = secSettings.defaultFontFamily,
                                                     searchQuery = searchQuery,
                                                     paperTheme = paperTheme,
                                                     a4Mode = true,
-                                                    pageNumber = pageIdx + 1,
+                                                    pageNumberLabel = pageSpec.formattedPageNumber,
                                                     totalPages = pages.size
                                                 )
                                             }
-                                            if (pages.size > 1 && !footerHasPageNumber) {
+                                            if (pages.size > 1 && !anyFooterHasPageNumber) {
                                                 Text(
-                                                    text = "Hal ${pageIdx + 1} / ${pages.size}",
+                                                    text = "Hal ${pageSpec.formattedPageNumber} / ${pages.size}",
                                                     fontSize = (9f * a4Scale).coerceAtLeast(7f).sp,
                                                     color = paperTheme.defaultInk.copy(alpha = 0.45f),
                                                     textAlign = TextAlign.End,
@@ -475,7 +485,8 @@ fun WordViewer(
                     contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    itemsIndexed(pages) { pageIdx, pageBlocks ->
+                    itemsIndexed(pages) { pageIdx, pageSlice ->
+                        val pageSpec = pageSpecs[pageIdx]
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
@@ -492,20 +503,20 @@ fun WordViewer(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 RenderBlocksList(
-                                    blocks = pageBlocks,
+                                    blocks = pageSlice.blocks,
                                     media = document.media,
                                     scale = textScale,
                                     defaultFontPt = 13.5f,
-                                    defaultFontFamily = pageSettings.defaultFontFamily,
+                                    defaultFontFamily = pageSpec.pageSettings.defaultFontFamily,
                                     searchQuery = searchQuery,
                                     paperTheme = paperTheme,
                                     a4Mode = false,
-                                    pageNumber = pageIdx + 1,
+                                    pageNumberLabel = pageSpec.formattedPageNumber,
                                     totalPages = pages.size
                                 )
                                 if (pages.size > 1) {
                                     Text(
-                                        text = "Halaman ${pageIdx + 1} / ${pages.size}",
+                                        text = "Halaman ${pageSpec.formattedPageNumber} / ${pages.size}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = paperTheme.defaultInk.copy(alpha = 0.45f),
                                         textAlign = TextAlign.End,
@@ -533,7 +544,7 @@ private fun RenderBlocksList(
     searchQuery: String,
     paperTheme: WordPaperTheme,
     a4Mode: Boolean,
-    pageNumber: Int,
+    pageNumberLabel: String,
     totalPages: Int
 ) {
     val adaptDark = paperTheme == WordPaperTheme.DARK
@@ -549,7 +560,7 @@ private fun RenderBlocksList(
                     baseBodySizePt = defaultFontPt,
                     defaultFontFamily = defaultFontFamily,
                     respectWordSpacing = a4Mode,
-                    pageNumber = pageNumber,
+                    pageNumberLabel = pageNumberLabel,
                     totalPages = totalPages
                 )
                 is WordBlock.Table -> WordTableView(
@@ -563,31 +574,14 @@ private fun RenderBlocksList(
                 )
                 is WordBlock.Image -> WordImageView(
                     imageBlock = block,
-                    bytes = media[block.mediaId]
+                    bytes = media[block.mediaId],
+                    scale = scale,
+                    a4Mode = a4Mode
                 )
                 WordBlock.PageBreak -> Unit
             }
         }
     }
-}
-
-private fun splitIntoPages(blocks: List<WordBlock>): List<List<WordBlock>> {
-    val pages = ArrayList<List<WordBlock>>()
-    var current = ArrayList<WordBlock>()
-    for (block in blocks) {
-        if (block is WordBlock.PageBreak) {
-            if (current.isNotEmpty()) {
-                pages.add(current)
-                current = ArrayList()
-            }
-        } else {
-            current.add(block)
-        }
-    }
-    if (current.isNotEmpty() || pages.isEmpty()) {
-        pages.add(current)
-    }
-    return pages
 }
 
 @Composable
@@ -601,7 +595,8 @@ internal fun ParagraphView(
     defaultFontFamily: DocFontFamily = DocFontFamily.DEFAULT,
     respectWordSpacing: Boolean = false,
     pageNumber: Int = 1,
-    totalPages: Int = 1
+    totalPages: Int = 1,
+    pageNumberLabel: String = pageNumber.toString()
 ) {
     val baseSize = when {
         paragraph.defaultFontSizePt != null && respectWordSpacing -> paragraph.defaultFontSizePt
@@ -665,7 +660,7 @@ internal fun ParagraphView(
                 searchQuery = searchQuery,
                 adaptDarkInk = adaptDarkInk,
                 defaultFontFamily = defaultFontFamily,
-                pageNumber = pageNumber,
+                pageNumberLabel = pageNumberLabel,
                 totalPages = totalPages
             )
             val leaderChar = when (rightTab.leader) {
@@ -692,7 +687,7 @@ internal fun ParagraphView(
                         searchQuery = searchQuery,
                         adaptDarkInk = adaptDarkInk,
                         defaultFontFamily = defaultFontFamily,
-                        pageNumber = pageNumber,
+                        pageNumberLabel = pageNumberLabel,
                         totalPages = totalPages
                     )
                     val titleAnnotated = buildRunsAnnotated(
@@ -704,7 +699,7 @@ internal fun ParagraphView(
                         searchQuery = searchQuery,
                         adaptDarkInk = adaptDarkInk,
                         defaultFontFamily = defaultFontFamily,
-                        pageNumber = pageNumber,
+                        pageNumberLabel = pageNumberLabel,
                         totalPages = totalPages
                     )
                     Box(modifier = Modifier.widthIn(min = markerWidth)) {
@@ -735,7 +730,7 @@ internal fun ParagraphView(
                         searchQuery = searchQuery,
                         adaptDarkInk = adaptDarkInk,
                         defaultFontFamily = defaultFontFamily,
-                        pageNumber = pageNumber,
+                        pageNumberLabel = pageNumberLabel,
                         totalPages = totalPages
                     )
                     Text(
@@ -786,7 +781,7 @@ internal fun ParagraphView(
     // Hanging numbered prefix slot (aligns "IV.   ERD", "V.   FLOWCHART", "1.   Pengguna..." cleanly)
     val prefix = paragraph.listPrefix
     if (respectWordSpacing && !prefix.isNullOrEmpty() && paragraph.hangingIndentPt > 0f && paragraph.alignment != TextAlignMode.CENTER) {
-        val prefixAnnotated = remember(paragraph, textScale, defaultColor, adaptDarkInk, defaultFontFamily) {
+        val prefixAnnotated = remember(paragraph, textScale, defaultColor, adaptDarkInk, defaultFontFamily, pageNumberLabel, totalPages) {
             buildRunsAnnotated(
                 prefix = prefix.trimEnd(),
                 runs = emptyList(),
@@ -796,12 +791,12 @@ internal fun ParagraphView(
                 searchQuery = "",
                 adaptDarkInk = adaptDarkInk,
                 defaultFontFamily = runsFontOrDefault(paragraph.runs, defaultFontFamily),
-                pageNumber = pageNumber,
+                pageNumberLabel = pageNumberLabel,
                 totalPages = totalPages,
                 inheritRunStyleFrom = paragraph.runs.firstOrNull()
             )
         }
-        val bodyAnnotated = remember(paragraph, searchQuery, textScale, defaultColor, adaptDarkInk, defaultFontFamily, pageNumber, totalPages) {
+        val bodyAnnotated = remember(paragraph, searchQuery, textScale, defaultColor, adaptDarkInk, defaultFontFamily, pageNumberLabel, totalPages) {
             buildRunsAnnotated(
                 prefix = null,
                 runs = paragraph.runs,
@@ -811,7 +806,7 @@ internal fun ParagraphView(
                 searchQuery = searchQuery,
                 adaptDarkInk = adaptDarkInk,
                 defaultFontFamily = defaultFontFamily,
-                pageNumber = pageNumber,
+                pageNumberLabel = pageNumberLabel,
                 totalPages = totalPages
             )
         }
@@ -846,8 +841,8 @@ internal fun ParagraphView(
         return
     }
 
-    val annotated = remember(paragraph, searchQuery, textScale, defaultColor, adaptDarkInk, defaultFontFamily, pageNumber, totalPages) {
-        buildStyledParagraph(paragraph, textScale, defaultColor, searchQuery, adaptDarkInk, defaultFontFamily, pageNumber, totalPages)
+    val annotated = remember(paragraph, searchQuery, textScale, defaultColor, adaptDarkInk, defaultFontFamily, pageNumberLabel, totalPages) {
+        buildStyledParagraph(paragraph, textScale, defaultColor, searchQuery, adaptDarkInk, defaultFontFamily, pageNumber, totalPages, pageNumberLabel)
     }
 
     if (annotated.isEmpty()) {
@@ -857,7 +852,10 @@ internal fun ParagraphView(
 
     val textIndent = when {
         !respectWordSpacing || paragraph.alignment == TextAlignMode.CENTER -> null
-        paragraph.firstLineIndentPt > 0f -> TextIndent(firstLine = (paragraph.firstLineIndentPt * textScale).sp)
+        paragraph.hangingIndentPt > 0f && paragraph.listPrefix.isNullOrEmpty() ->
+            TextIndent(firstLine = 0.sp, restLine = (paragraph.hangingIndentPt * textScale).sp)
+        paragraph.firstLineIndentPt > 0f ->
+            TextIndent(firstLine = (paragraph.firstLineIndentPt * textScale).sp)
         else -> null
     }
 
@@ -934,7 +932,8 @@ internal fun buildStyledParagraph(
     adaptDarkInk: Boolean = false,
     defaultFontFamily: DocFontFamily = DocFontFamily.DEFAULT,
     pageNumber: Int = 1,
-    totalPages: Int = 1
+    totalPages: Int = 1,
+    pageNumberLabel: String = pageNumber.toString()
 ): AnnotatedString = buildRunsAnnotated(
     prefix = paragraph.listPrefix,
     runs = paragraph.runs,
@@ -944,7 +943,7 @@ internal fun buildStyledParagraph(
     searchQuery = searchQuery,
     adaptDarkInk = adaptDarkInk,
     defaultFontFamily = defaultFontFamily,
-    pageNumber = pageNumber,
+    pageNumberLabel = pageNumberLabel,
     totalPages = totalPages
 )
 
@@ -957,7 +956,7 @@ private fun buildRunsAnnotated(
     searchQuery: String,
     adaptDarkInk: Boolean,
     defaultFontFamily: DocFontFamily,
-    pageNumber: Int,
+    pageNumberLabel: String,
     totalPages: Int,
     inheritRunStyleFrom: TextRun? = runs.firstOrNull()
 ): AnnotatedString {
@@ -982,7 +981,7 @@ private fun buildRunsAnnotated(
         }
         for (run in runs) {
             val resolvedText = run.text
-                .replace("{{PAGE_NUMBER}}", pageNumber.toString())
+                .replace("{{PAGE_NUMBER}}", pageNumberLabel)
                 .replace("{{TOTAL_PAGES}}", totalPages.toString())
                 .replace("\t", "    ")
             val start = length
@@ -1052,10 +1051,25 @@ private fun WordTableView(
     defaultFontFamily: DocFontFamily,
     a4Mode: Boolean
 ) {
-    val maxCols = table.rows.maxOfOrNull { it.size } ?: 1
+    val maxCols = maxOf(
+        table.colWeightFractions.size,
+        table.cellColSpans.maxOfOrNull { it.sum() } ?: 0,
+        table.rows.maxOfOrNull { it.size } ?: 1
+    ).coerceAtLeast(1)
     val fitToWidth = a4Mode || maxCols <= 3 || !table.hasBorders
     val adaptDark = paperTheme == WordPaperTheme.DARK
-    val cellScale = if (a4Mode) textScale else textScale * 0.9f
+    val cellScale = when {
+        a4Mode && maxCols > 16 -> textScale * 0.82f
+        a4Mode -> textScale
+        else -> textScale * 0.9f
+    }
+    val cellHorizPad = when {
+        !a4Mode -> 6.dp
+        maxCols > 14 -> 1.dp
+        maxCols > 6 -> 2.5.dp
+        else -> 4.dp
+    }
+    val cellVertPad = if (a4Mode && maxCols > 14) 1.5.dp else 3.dp
 
     if (fitToWidth) {
         Column(
@@ -1071,33 +1085,47 @@ private fun WordTableView(
                 )
         ) {
             table.rows.forEachIndexed { rowIdx, rowCells ->
+                val rowSpans = table.cellColSpans.getOrNull(rowIdx)
+                val rowShadings = table.cellShadingHex.getOrNull(rowIdx)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(IntrinsicSize.Min)
-                        .background(
-                            if (table.hasBorders && rowIdx == 0) paperTheme.tableHeaderBg else Color.Transparent
-                        )
                 ) {
+                    var gridColCursor = 0
                     rowCells.forEachIndexed { colIdx, paragraphs ->
-                        val weight = table.colWeightFractions.getOrNull(colIdx)?.coerceAtLeast(0.1f) ?: 1f
+                        val span = rowSpans?.getOrNull(colIdx)?.coerceAtLeast(1) ?: 1
+                        var weight = 0f
+                        for (g in gridColCursor until (gridColCursor + span)) {
+                            weight += table.colWeightFractions.getOrNull(g)?.coerceAtLeast(0.02f)
+                                ?: (1f / maxCols)
+                        }
+                        gridColCursor += span
+                        val cellBg = parseHexColor(rowShadings?.getOrNull(colIdx))
+                        val cellInk = when {
+                            cellBg != null && cellBg.luminance() < 0.42f -> Color.White
+                            cellBg != null -> Color(0xFF111827)
+                            else -> paperTheme.defaultInk
+                        }
+                        val cellAdaptDark = if (cellBg != null) false else adaptDark
                         Column(
                             modifier = Modifier
-                                .weight(weight)
+                                .weight(weight.coerceAtLeast(0.02f))
                                 .fillMaxHeight()
+                                .background(cellBg ?: Color.Transparent)
                                 .then(
                                     if (table.hasBorders) Modifier.border(0.5.dp, paperTheme.borderColor)
                                     else Modifier
                                 )
-                                .padding(horizontal = if (a4Mode) 4.dp else 6.dp, vertical = 3.dp)
+                                .padding(horizontal = cellHorizPad, vertical = cellVertPad)
                         ) {
                             paragraphs.forEach { p ->
                                 ParagraphView(
                                     paragraph = p,
                                     textScale = cellScale,
                                     searchQuery = searchQuery,
-                                    overrideDefaultColor = paperTheme.defaultInk,
-                                    adaptDarkInk = adaptDark,
+                                    overrideDefaultColor = cellInk,
+                                    adaptDarkInk = cellAdaptDark,
                                     baseBodySizePt = baseBodySizePt,
                                     defaultFontFamily = defaultFontFamily,
                                     respectWordSpacing = a4Mode
@@ -1120,16 +1148,25 @@ private fun WordTableView(
                 modifier = Modifier.border(1.dp, paperTheme.borderColor, RoundedCornerShape(6.dp))
             ) {
                 table.rows.forEachIndexed { rowIdx, rowCells ->
+                    val rowSpans = table.cellColSpans.getOrNull(rowIdx)
+                    val rowShadings = table.cellShadingHex.getOrNull(rowIdx)
                     Row(
-                        modifier = Modifier
-                            .height(IntrinsicSize.Min)
-                            .background(if (rowIdx == 0) paperTheme.tableHeaderBg else Color.Transparent)
+                        modifier = Modifier.height(IntrinsicSize.Min)
                     ) {
-                        rowCells.forEach { paragraphs ->
+                        rowCells.forEachIndexed { colIdx, paragraphs ->
+                            val span = rowSpans?.getOrNull(colIdx)?.coerceAtLeast(1) ?: 1
+                            val cellBg = parseHexColor(rowShadings?.getOrNull(colIdx))
+                            val cellInk = when {
+                                cellBg != null && cellBg.luminance() < 0.42f -> Color.White
+                                cellBg != null -> Color(0xFF111827)
+                                else -> paperTheme.defaultInk
+                            }
+                            val cellAdaptDark = if (cellBg != null) false else adaptDark
                             Column(
                                 modifier = Modifier
-                                    .width(140.dp)
+                                    .width(140.dp * span)
                                     .fillMaxHeight()
+                                    .background(cellBg ?: Color.Transparent)
                                     .border(0.5.dp, paperTheme.borderColor)
                                     .padding(8.dp)
                             ) {
@@ -1138,8 +1175,8 @@ private fun WordTableView(
                                         paragraph = p,
                                         textScale = cellScale,
                                         searchQuery = searchQuery,
-                                        overrideDefaultColor = paperTheme.defaultInk,
-                                        adaptDarkInk = adaptDark,
+                                        overrideDefaultColor = cellInk,
+                                        adaptDarkInk = cellAdaptDark,
                                         baseBodySizePt = baseBodySizePt,
                                         defaultFontFamily = defaultFontFamily,
                                         respectWordSpacing = false
@@ -1157,7 +1194,9 @@ private fun WordTableView(
 @Composable
 private fun WordImageView(
     imageBlock: WordBlock.Image,
-    bytes: ByteArray?
+    bytes: ByteArray?,
+    scale: Float = 1f,
+    a4Mode: Boolean = false
 ) {
     if (bytes == null) return
     val bitmap = remember(bytes) {
@@ -1173,11 +1212,16 @@ private fun WordImageView(
         TextAlignMode.RIGHT -> Alignment.CenterEnd
         else -> Alignment.CenterStart
     }
+    val topPad = if (a4Mode && imageBlock.spaceBeforePt > 0f) {
+        (imageBlock.spaceBeforePt * scale).dp
+    } else {
+        4.dp
+    }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(top = topPad, bottom = 4.dp),
         contentAlignment = boxAlignment
     ) {
         Image(

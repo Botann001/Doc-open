@@ -3,12 +3,16 @@ package com.example.docopen.parser
 import com.example.docopen.model.CellCoord
 import com.example.docopen.model.DocFontFamily
 import com.example.docopen.model.DocumentType
+import com.example.docopen.model.PageNumberFormat
 import com.example.docopen.model.SlideElement
 import com.example.docopen.model.TabAlign
 import com.example.docopen.model.TabLeader
 import com.example.docopen.model.TextAlignMode
 import com.example.docopen.model.WordBlock
+import com.example.docopen.model.splitWordBlocksIntoPages
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -742,6 +746,113 @@ class DocumentParsersTest {
         assertEquals("Tautan", paragraphs[1].plainText)
     }
 
+    private fun buildDocWithTable(text: String, ttpIndexes: List<Int>?, tdefBeforeTtp: Boolean = false): ByteArray {
+        val textBytes = text.toByteArray(StandardCharsets.ISO_8859_1)
+        val wordStream = ByteArray(0x400 + textBytes.size)
+        System.arraycopy(textBytes, 0, wordStream, 0x400, textBytes.size)
+        val wBuf = ByteBuffer.wrap(wordStream).order(ByteOrder.LITTLE_ENDIAN)
+        wBuf.putShort(0x00, 0xA5EC.toShort())
+        wBuf.putShort(0x0A, 0x0200.toShort())
+        wBuf.putInt(0x4C, text.length)
+
+        val table = ByteArray(64)
+        val tBuf = ByteBuffer.wrap(table).order(ByteOrder.LITTLE_ENDIAN)
+        table[0] = 0x02
+        tBuf.putInt(1, 16)
+        tBuf.putInt(5, 0)
+        tBuf.putInt(9, text.length)
+        tBuf.putInt(5 + 8 + 2, (0x400 shl 1) or 0x40000000)
+        wBuf.putInt(0x01A2, 0)
+        wBuf.putInt(0x01A6, 21)
+
+        if (ttpIndexes != null) {
+            // PlcBtePapx di table stream offset 32: 2 FC + 1 PN, menunjuk FKP di WordDocument 0x200.
+            wBuf.putInt(0x0102, 32)
+            wBuf.putInt(0x0106, 12)
+            tBuf.putInt(32, 0x400)
+            tBuf.putInt(36, 0x400 + text.length)
+            tBuf.putInt(40, 1)
+
+            // FKP: tiap indeks TTP menjadi run 1 karakter; sisanya run tanpa properti.
+            val bounds = ArrayList<Int>()
+            val hasProps = ArrayList<Boolean>()
+            var cursor = 0
+            for (idx in ttpIndexes) {
+                if (idx > cursor) { bounds.add(cursor); hasProps.add(false) }
+                bounds.add(idx); hasProps.add(true)
+                cursor = idx + 1
+            }
+            if (cursor < text.length) { bounds.add(cursor); hasProps.add(false) }
+            bounds.add(text.length)
+            val crun = hasProps.size
+            val page = 0x200
+            for (i in bounds.indices) wBuf.putInt(page + i * 4, 0x400 + bounds[i])
+            val bxStart = page + 4 * (crun + 1)
+            val papxWordOffset = 100 / 2
+            for (r in 0 until crun) {
+                if (hasProps[r]) wordStream[bxStart + r * 13] = papxWordOffset.toByte()
+            }
+            val papx = page + 100
+            if (tdefBeforeTtp) {
+                // istd(2) + sprmTDefTable(2 opcode + 6 operand, cb=5) + sprmPFTtp(3) = 13 byte -> cb 7
+                wordStream[papx] = 7
+                wordStream[papx + 3] = 0x08
+                wordStream[papx + 4] = 0xD6.toByte()
+                wordStream[papx + 5] = 5
+                wordStream[papx + 6] = 0
+                wordStream[papx + 11] = 0x17
+                wordStream[papx + 12] = 0x24
+                wordStream[papx + 13] = 1
+            } else {
+                wordStream[papx] = 3                       // cb -> 2*3-1 = 5 byte data
+                wordStream[papx + 3] = 0x17                // sprmPFTtp = 0x2417
+                wordStream[papx + 4] = 0x24
+                wordStream[papx + 5] = 1
+            }
+            wordStream[page + 511] = crun.toByte()
+        }
+        return buildOle2(mapOf("WordDocument" to wordStream, "1Table" to table))
+    }
+
+    @Test
+    fun docBinaryParser_splitsTableRowsUsingPapxTtpFlag() {
+        // Baris 1: [A, (kosong), B]; baris 2: [C, D, E]. Penutup baris juga U+0007.
+        val text = "Judul\rA\u0007\u0007B\u0007\u0007C\u0007D\u0007E\u0007\u0007Akhir\r"
+        val ttp = listOf(text.indexOf("B\u0007\u0007") + 2, text.indexOf("E\u0007\u0007") + 2)
+        val parsed = DocBinaryParser.parse("tabel.doc", buildDocWithTable(text, ttp))
+
+        val table = parsed.blocks.filterIsInstance<WordBlock.Table>().single()
+        assertEquals(2, table.rows.size)
+        assertEquals(listOf("A", "", "B"), table.rows[0].map { it[0].plainText })
+        assertEquals(listOf("C", "D", "E"), table.rows[1].map { it[0].plainText })
+        val paragraphs = parsed.blocks.filterIsInstance<WordBlock.Paragraph>().map { it.plainText }
+        assertEquals(listOf("Judul", "Akhir"), paragraphs)
+    }
+
+    @Test
+    fun docBinaryParser_findsTtpAfterTableDefinitionSprm() {
+        val text = "A\u0007B\u0007\u0007C\u0007\u0007\u0007D\u0007E\u0007\u0007Akhir\r"
+        val first = text.indexOf("B\u0007\u0007") + 2
+        val second = text.indexOf("C\u0007\u0007\u0007") + 3
+        val third = text.indexOf("E\u0007\u0007") + 2
+        val parsed = DocBinaryParser.parse("tabel.doc", buildDocWithTable(text, listOf(first, second, third), tdefBeforeTtp = true))
+        val table = parsed.blocks.filterIsInstance<WordBlock.Table>().single()
+        assertEquals(3, table.rows.size)
+        assertEquals(listOf("A", "B"), table.rows[0].map { it[0].plainText })
+        assertEquals(listOf("C", ""), table.rows[1].map { it[0].plainText })
+        assertEquals(listOf("D", "E"), table.rows[2].map { it[0].plainText })
+    }
+
+    @Test
+    fun docBinaryParser_withoutPapxFallsBackToDoubleCellMarkAsRowEnd() {
+        val text = "A\u0007B\u0007\u0007C\u0007D\u0007\u0007Akhir\r"
+        val parsed = DocBinaryParser.parse("tabel.doc", buildDocWithTable(text, null))
+        val table = parsed.blocks.filterIsInstance<WordBlock.Table>().single()
+        assertEquals(2, table.rows.size)
+        assertEquals(listOf("A", "B"), table.rows[0].map { it[0].plainText })
+        assertEquals(listOf("C", "D"), table.rows[1].map { it[0].plainText })
+    }
+
     @Test
     fun xlsBinaryParser_readsOle2Biff8SheetSstAndNumbers() {
         val wbOut = ByteArrayOutputStream()
@@ -849,6 +960,320 @@ class DocumentParsersTest {
     fun pdfMagicSignature_isDetectedWithoutExtension() {
         val fakePdf = "%PDF-1.4\n1 0 obj\n".toByteArray(StandardCharsets.US_ASCII)
         assertEquals(DocumentType.PDF, DocumentLoader.detectTypeFromBytes(fakePdf, null))
+    }
+
+    @Test
+    fun docxParser_formatsHierarchicalLvlTextCapsCharStyleAndMergedTables() {
+        val stylesXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:style w:type="character" w:styleId="StrongCaps">
+                <w:rPr><w:b/><w:caps/></w:rPr>
+              </w:style>
+            </w:styles>
+        """.trimIndent()
+        val numberingXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="7">
+                <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+                <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2"/></w:lvl>
+                <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2.%3"/></w:lvl>
+              </w:abstractNum>
+              <w:num w:numId="7"><w:abstractNumId w:val="7"/></w:num>
+            </w:numbering>
+        """.trimIndent()
+        val docXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Pendahuluan</w:t></w:r></w:p>
+                <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Latar Belakang</w:t></w:r></w:p>
+                <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Rumusan Masalah</w:t></w:r></w:p>
+                <w:p><w:pPr><w:numPr><w:ilvl w:val="2"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Sub Rumusan</w:t></w:r></w:p>
+                <w:p>
+                  <w:r><w:rPr><w:rStyle w:val="StrongCaps"/></w:rPr><w:t>Gambar 3.1 Flowchart Sistem</w:t></w:r>
+                </w:p>
+                <w:tbl>
+                  <w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/><w:gridCol w:w="5000"/></w:tblGrid>
+                  <w:tr>
+                    <w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Gabung Dua</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>Kanan</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                  <w:tr>
+                    <w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                </w:tbl>
+              </w:body>
+            </w:document>
+        """.trimIndent()
+
+        val parsed = DocxParser.parse(
+            "proposal.docx",
+            buildZip(
+                mapOf(
+                    "word/document.xml" to docXml,
+                    "word/styles.xml" to stylesXml,
+                    "word/numbering.xml" to numberingXml
+                )
+            )
+        )
+        val paras = parsed.blocks.filterIsInstance<WordBlock.Paragraph>()
+        assertEquals("1. ", paras[0].listPrefix)
+        assertEquals("1.1 ", paras[1].listPrefix)
+        assertEquals("1.2 ", paras[2].listPrefix)
+        assertEquals("1.2.1 ", paras[3].listPrefix)
+
+        assertEquals("GAMBAR 3.1 FLOWCHART SISTEM", paras[4].plainText)
+        assertTrue(paras[4].runs[0].bold)
+
+        val tbl = parsed.blocks.filterIsInstance<WordBlock.Table>().single()
+        assertEquals(listOf(listOf(2, 1), listOf(1, 1, 1)), tbl.cellColSpans)
+    }
+
+    @Test
+    fun docxParser_centersAnchoredImageSuppressesTocHyperlinkAndResolvesMultiSectionNumbering() {
+        val stylesXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+                <w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>
+              </w:style>
+              <w:style w:type="paragraph" w:styleId="NormalWeb">
+                <w:basedOn w:val="Normal"/>
+              </w:style>
+              <w:style w:type="character" w:styleId="Hyperlink">
+                <w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr>
+              </w:style>
+              <w:style w:type="paragraph" w:styleId="TOC1">
+                <w:basedOn w:val="Normal"/>
+                <w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="7927"/></w:tabs></w:pPr>
+                <w:rPr><w:b/></w:rPr>
+              </w:style>
+              <w:style w:type="paragraph" w:styleId="TableofFigures">
+                <w:basedOn w:val="Normal"/>
+                <w:pPr><w:ind w:left="480" w:hanging="480"/></w:pPr>
+              </w:style>
+            </w:styles>
+        """.trimIndent()
+        val relsXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/logo.png"/>
+              <Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+              <Relationship Id="rIdExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org" TargetMode="External"/>
+            </Relationships>
+        """.trimIndent()
+        val footerXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:p>
+                <w:pPr><w:jc w:val="center"/></w:pPr>
+                <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                <w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
+                <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+                <w:r><w:t>1</w:t></w:r>
+                <w:r><w:fldChar w:fldCharType="end"/></w:r>
+              </w:p>
+            </w:ftr>
+        """.trimIndent()
+        val docXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                        xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+              <w:body>
+                <w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>PROPOSAL SKRIPSI</w:t></w:r></w:p>
+                <w:p>
+                  <w:pPr><w:pStyle w:val="NormalWeb"/></w:pPr>
+                  <w:r>
+                    <w:drawing>
+                      <wp:anchor behindDoc="0">
+                        <wp:positionH relativeFrom="margin"><wp:align>center</wp:align></wp:positionH>
+                        <wp:positionV relativeFrom="paragraph"><wp:posOffset>529590</wp:posOffset></wp:positionV>
+                        <wp:extent cx="1800000" cy="1800000"/>
+                        <wp:wrapTopAndBottom/>
+                        <wp:docPr id="1" name="Logo UNISKA"/>
+                        <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                          <pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic>
+                        </a:graphicData></a:graphic>
+                      </wp:anchor>
+                    </w:drawing>
+                  </w:r>
+                </w:p>
+                <w:p/>
+                <w:p/>
+                <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+                <w:p>
+                  <w:pPr><w:pStyle w:val="TOC1"/></w:pPr>
+                  <w:hyperlink w:anchor="_Toc123">
+                    <w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>DAFTAR ISI</w:t></w:r>
+                    <w:r><w:rPr><w:webHidden/></w:rPr><w:tab/></w:r>
+                    <w:r><w:rPr><w:webHidden/></w:rPr><w:t>ii</w:t></w:r>
+                  </w:hyperlink>
+                </w:p>
+                <w:p>
+                  <w:pPr><w:pStyle w:val="TableofFigures"/></w:pPr>
+                  <w:hyperlink w:anchor="_2.2_Tabel">
+                    <w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>Tabel 2.1</w:t></w:r>
+                    <w:r><w:rPr><w:webHidden/></w:rPr><w:tab/></w:r>
+                    <w:r><w:rPr><w:webHidden/></w:rPr><w:t>1</w:t></w:r>
+                  </w:hyperlink>
+                </w:p>
+                <w:p>
+                  <w:pPr>
+                    <w:sectPr>
+                      <w:footerReference w:type="default" r:id="rIdF1"/>
+                      <w:pgSz w:w="11906" w:h="16838"/>
+                      <w:pgNumType w:fmt="lowerRoman" w:start="1"/>
+                    </w:sectPr>
+                  </w:pPr>
+                </w:p>
+                <w:p>
+                  <w:r><w:t>BAB I</w:t></w:r>
+                  <w:hyperlink r:id="rIdExt">
+                    <w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t> https://example.org</w:t></w:r>
+                  </w:hyperlink>
+                </w:p>
+                <w:p>
+                  <w:pPr>
+                    <w:sectPr>
+                      <w:pgSz w:w="11906" w:h="16838"/>
+                      <w:pgNumType w:start="1"/>
+                    </w:sectPr>
+                  </w:pPr>
+                </w:p>
+                <w:tbl>
+                  <w:tr>
+                    <w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="2E74B5"/></w:tcPr><w:p><w:r><w:t>Field</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="FFFFFF"/></w:tcPr><w:p><w:r><w:t>Tipe</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                </w:tbl>
+                <w:p>
+                  <w:pPr>
+                    <w:ind w:left="720" w:hanging="720"/>
+                  </w:pPr>
+                  <w:r><w:t>Cepeda, J. (2025). Referensi daftar pustaka.</w:t></w:r>
+                </w:p>
+                <w:sectPr>
+                  <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+                </w:sectPr>
+              </w:body>
+            </w:document>
+        """.trimIndent()
+
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zos ->
+            fun put(name: String, data: ByteArray) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(data)
+                zos.closeEntry()
+            }
+            put("word/document.xml", docXml.toByteArray(StandardCharsets.UTF_8))
+            put("word/_rels/document.xml.rels", relsXml.toByteArray(StandardCharsets.UTF_8))
+            put("word/styles.xml", stylesXml.toByteArray(StandardCharsets.UTF_8))
+            put("word/footer1.xml", footerXml.toByteArray(StandardCharsets.UTF_8))
+            put("word/media/logo.png", byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+
+        val parsed = DocxParser.parse("proposal_fidelity.docx", out.toByteArray())
+
+        // 1. Anchored cover logo centers via wp:positionH align=center and keeps vertical posOffset
+        val logo = parsed.blocks.filterIsInstance<WordBlock.Image>().single()
+        assertEquals(TextAlignMode.CENTER, logo.alignment)
+        assertEquals(41.7f, logo.spaceBeforePt, 0.2f)
+
+        // 2. TOC & TableofFigures suppress blue/underline Hyperlink style; external hyperlink preserves it
+        val paras = parsed.blocks.filterIsInstance<WordBlock.Paragraph>()
+        val tocPara = paras.first { it.plainText.startsWith("DAFTAR ISI") }
+        assertNull(tocPara.runs[0].colorHex)
+        assertFalse(tocPara.runs[0].underline)
+        assertTrue(tocPara.runs[0].bold)
+
+        val tofPara = paras.first { it.plainText.startsWith("Tabel 2.1") }
+        assertNull(tofPara.runs[0].colorHex)
+        assertFalse(tofPara.runs[0].underline)
+        assertEquals(24f, tofPara.indentLeftPt, 0.1f)
+        assertEquals(24f, tofPara.hangingIndentPt, 0.1f)
+
+        val bab1Para = paras.first { it.plainText.startsWith("BAB I") }
+        val extRun = bab1Para.runs.first { it.text.contains("https://example.org") }
+        assertEquals("#0563C1", extRun.colorHex)
+        assertTrue(extRun.underline)
+
+        // 3. Multi-section page numbering (i, ii -> restart 1 -> continue 2 in landscape)
+        val slices = splitWordBlocksIntoPages(parsed.blocks)
+        val pageSpecs = parsed.resolvePageSpecs(slices.map { it.startBlockIndex })
+        assertEquals(4, pageSpecs.size)
+        assertEquals("i", pageSpecs[0].formattedPageNumber)
+        assertEquals("ii", pageSpecs[1].formattedPageNumber)
+        assertEquals("1", pageSpecs[2].formattedPageNumber)
+        assertEquals("2", pageSpecs[3].formattedPageNumber)
+        // Page 4 (section 2) inherits footer1 and uses landscape dimensions
+        assertTrue(pageSpecs[3].pageSettings.pageWidthPt > pageSpecs[3].pageSettings.pageHeightPt)
+        assertEquals("{{PAGE_NUMBER}}", (pageSpecs[3].footerBlocks[0] as WordBlock.Paragraph).plainText)
+        assertEquals("iv", PageNumberFormat.LOWER_ROMAN.format(4))
+
+        // 4. Table cell shading parses non-white fill (#2E74B5) and ignores #FFFFFF
+        val tbl = parsed.blocks.filterIsInstance<WordBlock.Table>().single()
+        assertEquals(listOf(listOf("#2E74B5", null)), tbl.cellShadingHex)
+
+        // 5. Bibliography paragraph keeps hanging indent
+        val bibPara = paras.first { it.plainText.startsWith("Cepeda") }
+        assertEquals(36f, bibPara.indentLeftPt, 0.1f)
+        assertEquals(36f, bibPara.hangingIndentPt, 0.1f)
+    }
+
+    @Test
+    fun docxParser_respectsTitlePgSuppressingFirstPageFooter() {
+        val relsXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        val footerXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:p><w:r><w:t>{{PAGE_NUMBER}}</w:t></w:r></w:p>
+            </w:ftr>
+        """.trimIndent()
+        val docXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <w:body>
+                <w:p><w:r><w:t>Sampul</w:t></w:r></w:p>
+                <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+                <w:p><w:r><w:t>Halaman Dua</w:t></w:r></w:p>
+                <w:sectPr>
+                  <w:footerReference w:type="default" r:id="rIdF1"/>
+                  <w:titlePg/>
+                  <w:pgNumType w:fmt="lowerRoman" w:start="1"/>
+                </w:sectPr>
+              </w:body>
+            </w:document>
+        """.trimIndent()
+        val parsed = DocxParser.parse(
+            "titlepg.docx",
+            buildZip(
+                mapOf(
+                    "word/document.xml" to docXml,
+                    "word/_rels/document.xml.rels" to relsXml,
+                    "word/footer1.xml" to footerXml
+                )
+            )
+        )
+        val slices = splitWordBlocksIntoPages(parsed.blocks)
+        val specs = parsed.resolvePageSpecs(slices.map { it.startBlockIndex })
+        assertEquals(2, specs.size)
+        assertTrue(specs[0].footerBlocks.isEmpty())
+        assertEquals(1, specs[1].footerBlocks.size)
+        assertEquals("ii", specs[1].formattedPageNumber)
     }
 
     @Test

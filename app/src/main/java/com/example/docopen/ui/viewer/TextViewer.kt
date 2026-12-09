@@ -69,11 +69,11 @@ fun TextViewer(
     document: ParsedDocument.Text,
     searchQuery: String,
     showControls: Boolean,
+    modifier: Modifier = Modifier,
     isEditing: Boolean = false,
     onSaveText: (String) -> Unit = {},
     onSaveAsText: (String) -> Unit = {},
-    onCancelEdit: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onCancelEdit: () -> Unit = {}
 ) {
     var fontSizeSp by remember { mutableFloatStateOf(14f) }
     var showLineNumbers by remember { mutableStateOf(true) }

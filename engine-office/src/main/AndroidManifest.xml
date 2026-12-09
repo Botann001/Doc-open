@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Mesin LibreOfficeKit berjalan di proses terpisah agar menutup dokumen tidak menutup aplikasi utama. -->
+        <service
+            android:name="dev.offlineoffice.office.OfficeService"
+            android:exported="false"
+            android:process=":office" />
+    </application>
+</manifest>

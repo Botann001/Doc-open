@@ -3,4 +3,6 @@
     <cache-path name="shared_cache" path="." />
     <files-path name="samples" path="samples/" />
     <files-path name="converted" path="converted/" />
+    <files-path name="recent_cache" path="recent_cache/" />
+    <files-path name="recovery" path="recovery/" />
 </paths>

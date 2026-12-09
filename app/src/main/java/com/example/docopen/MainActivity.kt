@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
             DocOpenTheme {
                 val homeState by viewModel.homeState.collectAsStateWithLifecycle()
                 val viewerState by viewModel.viewerState.collectAsStateWithLifecycle()
+                val openTabs by viewModel.openTabs.collectAsStateWithLifecycle()
                 val conversionState by viewModel.conversionState.collectAsStateWithLifecycle()
 
                 var pendingSaveMime by remember { mutableStateOf("application/octet-stream") }
@@ -124,6 +125,8 @@ class MainActivity : ComponentActivity() {
                         },
                         onSelectCategory = viewModel::selectCategory,
                         onSearchChange = viewModel::updateSearchQuery,
+                        onSelectTab = { id -> viewModel.selectTab(id) },
+                        onCloseTab = viewModel::closeTab,
                         onOpenRecent = { uri -> viewModel.openUri(uri, takePersistablePermission = false) },
                         onToggleFavorite = viewModel::toggleFavorite,
                         onRemoveRecent = viewModel::removeRecent,
@@ -132,7 +135,13 @@ class MainActivity : ComponentActivity() {
                 } else {
                     DocumentViewerScreen(
                         state = viewerState,
+                        openTabs = openTabs,
                         onBack = viewModel::closeViewer,
+                        onPickAnotherFile = { filePicker.launch(arrayOf("*/*")) },
+                        onSelectTab = { id -> viewModel.selectTab(id) },
+                        onCloseTab = viewModel::closeTab,
+                        onReloadTab = { lightweight -> viewModel.reloadActiveTab(forceLightweight = lightweight) },
+                        onSaveOffice = { saveAs -> viewModel.saveActiveOfficeDocument(forceSaveAs = saveAs) },
                         onSaveText = viewModel::saveEditedText,
                         onSaveWord = viewModel::saveEditedWord,
                         onConvertPdfToWord = viewModel::convertCurrentPdfToWord,
@@ -216,6 +225,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.checkpointOnBackground()
     }
 
     override fun onNewIntent(intent: Intent) {

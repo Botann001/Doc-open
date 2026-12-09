@@ -127,8 +127,70 @@ object DocumentLoader {
                 if (isZipSignature(bytes)) PptxParser.parse(fileName, bytes)
                 else PptBinaryParser.parse(fileName, bytes)
             }
+            DocumentType.ODT, DocumentType.RTF, DocumentType.ODS, DocumentType.ODP ->
+                throw IllegalArgumentException("Format ${type.label} membutuhkan mesin LibreOfficeKit")
             DocumentType.PDF -> throw IllegalArgumentException("Gunakan loadFromUri/loadFromFile untuk PDF")
         }
+    }
+
+    /**
+     * Mendeteksi tipe dokumen dari stream/file kecil (header 16 KB pertama + hint ekstensi/MIME)
+     * tanpa perlu memuat file besar ke RAM.
+     */
+    fun detectTypeFromFile(file: File, displayName: String? = null, mimeType: String? = null): DocumentType? {
+        val hint = detectTypeHint(displayName ?: file.name, mimeType)
+        val header = runCatching {
+            file.inputStream().use { ins ->
+                val buf = ByteArray(16 * 1024)
+                val r = ins.read(buf)
+                if (r > 0) buf.copyOf(r) else ByteArray(0)
+            }
+        }.getOrDefault(ByteArray(0))
+        if (header.size >= 5 &&
+            header[0] == '%'.code.toByte() &&
+            header[1] == 'P'.code.toByte() &&
+            header[2] == 'D'.code.toByte() &&
+            header[3] == 'F'.code.toByte()
+        ) {
+            return DocumentType.PDF
+        }
+        if (header.size >= 5 && String(header, 0, 5, Charsets.US_ASCII) == "{\\rtf") {
+            return DocumentType.RTF
+        }
+        if (isZipSignature(header)) {
+            val zipType = sniffZipFromFile(file)
+            if (zipType != null) return zipType
+        }
+        if (hint != null) return hint
+        if (Ole2Reader.isOle2(header)) {
+            val full = runCatching { file.inputStream().use { readBytesBounded(it, MAX_IN_MEMORY_OFFICE_BYTES) } }.getOrNull()
+            if (full != null) {
+                sniffOle2Type(full)?.let { return it }
+            }
+        }
+        return if (looksLikePlainText(header)) DocumentType.TXT else null
+    }
+
+    private fun sniffZipFromFile(file: File): DocumentType? {
+        return runCatching {
+            java.util.zip.ZipFile(file).use { zf ->
+                when {
+                    zf.getEntry("word/document.xml") != null -> DocumentType.DOCX
+                    zf.getEntry("xl/workbook.xml") != null -> DocumentType.XLSX
+                    zf.getEntry("ppt/presentation.xml") != null -> DocumentType.PPTX
+                    zf.getEntry("mimetype") != null -> {
+                        val mime = zf.getInputStream(zf.getEntry("mimetype")).bufferedReader().readText().trim()
+                        when {
+                            mime.contains("opendocument.text") -> DocumentType.ODT
+                            mime.contains("opendocument.spreadsheet") -> DocumentType.ODS
+                            mime.contains("opendocument.presentation") -> DocumentType.ODP
+                            else -> null
+                        }
+                    }
+                    else -> null
+                }
+            }
+        }.getOrNull()
     }
 
     fun detectTypeHint(fileName: String?, mimeType: String?): DocumentType? {
@@ -200,10 +262,17 @@ object DocumentLoader {
         return sample == 0 || nonPrintable * 20 < sample
     }
 
-    private fun copyToPdfCache(context: Context, uri: Uri, name: String): File {
+    private const val PDF_CACHE_KEEP = 5
+
+    /** Folder cache PDF; file lama selain [PDF_CACHE_KEEP] terbaru dibersihkan setiap kali dipakai. */
+    private fun pdfCacheDir(context: Context): File {
         val dir = File(context.cacheDir, "pdf_viewer_cache").apply { mkdirs() }
-        // Clean old temp PDFs beyond 5 files to keep cache tidy
-        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(5)?.forEach { it.delete() }
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(PDF_CACHE_KEEP)?.forEach { it.delete() }
+        return dir
+    }
+
+    private fun copyToPdfCache(context: Context, uri: Uri, name: String): File {
+        val dir = pdfCacheDir(context)
         val safeName = name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val outFile = File(dir, "${System.currentTimeMillis()}_$safeName.pdf")
         context.contentResolver.openInputStream(uri)?.use { input ->
@@ -213,7 +282,7 @@ object DocumentLoader {
     }
 
     private fun writePdfCacheBytes(context: Context, name: String, bytes: ByteArray): File {
-        val dir = File(context.cacheDir, "pdf_viewer_cache").apply { mkdirs() }
+        val dir = pdfCacheDir(context)
         val safeName = name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val outFile = File(dir, "${System.currentTimeMillis()}_$safeName.pdf")
         outFile.writeBytes(bytes)

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -55,10 +56,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.docopen.data.OpenDocumentTab
 import com.example.docopen.data.RecentDocument
 import com.example.docopen.data.SampleDocumentItem
 import com.example.docopen.model.DocumentCategory
@@ -77,6 +80,8 @@ fun HomeScreen(
     onConvertWordToPdf: () -> Unit,
     onSelectCategory: (DocumentCategory) -> Unit,
     onSearchChange: (String) -> Unit,
+    onSelectTab: (String) -> Unit,
+    onCloseTab: (String) -> Unit,
     onOpenRecent: (Uri) -> Unit,
     onToggleFavorite: (String) -> Unit,
     onRemoveRecent: (String) -> Unit,
@@ -116,6 +121,27 @@ fun HomeScreen(
         ) {
             item {
                 HeroOpenCard(onPickFile = onPickFile)
+            }
+
+            if (state.openTabs.isNotEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Tab Terbuka (${state.openTabs.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items(state.openTabs, key = { it.id }) { tab ->
+                                OpenTabCard(
+                                    tab = tab,
+                                    onOpen = { onSelectTab(tab.id) },
+                                    onClose = { onCloseTab(tab.id) }
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             item {
@@ -261,7 +287,7 @@ private fun HeroOpenCard(onPickFile: () -> Unit) {
                 color = Color.White
             )
             Text(
-                text = "Mendukung PDF, Word (.doc/.docx), Excel (.xls/.xlsx), PowerPoint (.ppt/.pptx), dan Teks (.txt).",
+                text = "Mendukung PDF, Word (.doc/.docx/.odt/.rtf), Excel (.xls/.xlsx/.ods), PowerPoint (.ppt/.pptx/.odp), dan Teks (.txt).",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color.White.copy(alpha = 0.9f)
             )
@@ -281,6 +307,59 @@ private fun HeroOpenCard(onPickFile: () -> Unit) {
 }
 
 @Composable
+private fun OpenTabCard(
+    tab: OpenDocumentTab,
+    onOpen: () -> Unit,
+    onClose: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        modifier = Modifier
+            .widthIn(min = 180.dp, max = 230.dp)
+            .clickable(onClick = onOpen)
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = tab.documentType.badgeColor()
+            ) {
+                Text(
+                    text = tab.documentType.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = tab.displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (tab.isDirty) "• Belum disimpan" else "Siap lanjutkan",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (tab.isDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+            IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
+                Icon(Icons.Default.Close, contentDescription = "Tutup tab", modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
 private fun RecentDocumentRow(
     doc: RecentDocument,
     onOpen: () -> Unit,
@@ -288,8 +367,9 @@ private fun RecentDocumentRow(
     onRemove: () -> Unit
 ) {
     val context = LocalContext.current
+    val locale = LocalConfiguration.current.locales[0]
     val sizeText = Formatter.formatShortFileSize(context, doc.fileSizeBytes)
-    val timeText = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(doc.lastOpenedMillis))
+    val timeText = SimpleDateFormat("dd MMM, HH:mm", locale).format(Date(doc.lastOpenedMillis))
 
     Card(
         modifier = Modifier

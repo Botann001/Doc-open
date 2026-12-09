@@ -25,12 +25,30 @@ enum class DocumentType(
         DocumentCategory.WORD,
         listOf("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
     ),
+    ODT(
+        "ODT",
+        "odt",
+        DocumentCategory.WORD,
+        listOf("application/vnd.oasis.opendocument.text")
+    ),
+    RTF(
+        "RTF",
+        "rtf",
+        DocumentCategory.WORD,
+        listOf("application/rtf", "text/rtf")
+    ),
     XLS("XLS", "xls", DocumentCategory.EXCEL, listOf("application/vnd.ms-excel")),
     XLSX(
         "XLSX",
         "xlsx",
         DocumentCategory.EXCEL,
         listOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    ),
+    ODS(
+        "ODS",
+        "ods",
+        DocumentCategory.EXCEL,
+        listOf("application/vnd.oasis.opendocument.spreadsheet")
     ),
     PPT("PPT", "ppt", DocumentCategory.POWERPOINT, listOf("application/vnd.ms-powerpoint")),
     PPTX(
@@ -39,12 +57,23 @@ enum class DocumentType(
         DocumentCategory.POWERPOINT,
         listOf("application/vnd.openxmlformats-officedocument.presentationml.presentation")
     ),
+    ODP(
+        "ODP",
+        "odp",
+        DocumentCategory.POWERPOINT,
+        listOf("application/vnd.oasis.opendocument.presentation")
+    ),
     TXT(
         "TXT",
         "txt",
         DocumentCategory.TEXT,
         listOf("text/plain", "text/csv", "text/markdown", "application/json", "application/xml")
     );
+
+    val isOfficeFormat: Boolean
+        get() = category == DocumentCategory.WORD ||
+            category == DocumentCategory.EXCEL ||
+            category == DocumentCategory.POWERPOINT
 
     companion object {
         fun fromExtension(ext: String?): DocumentType? {
@@ -53,10 +82,14 @@ enum class DocumentType(
                 "pdf" -> PDF
                 "doc" -> DOC
                 "docx" -> DOCX
+                "odt", "fodt" -> ODT
+                "rtf" -> RTF
                 "xls" -> XLS
                 "xlsx" -> XLSX
+                "ods", "fods" -> ODS
                 "ppt" -> PPT
                 "pptx" -> PPTX
+                "odp", "fodp" -> ODP
                 "txt", "log", "md", "csv", "json", "xml", "yaml", "yml", "ini", "conf" -> TXT
                 else -> null
             }
@@ -64,6 +97,7 @@ enum class DocumentType(
 
         fun fromMimeType(mime: String?): DocumentType? {
             val normalized = mime?.substringBefore(';')?.trim()?.lowercase() ?: return null
+            if (normalized == "text/rtf") return RTF
             if (normalized.startsWith("text/")) return TXT
             return entries.firstOrNull { type ->
                 type.mimeTypes.any { it.equals(normalized, ignoreCase = true) }
@@ -78,10 +112,15 @@ enum class DocumentType(
             "application/json",
             "application/msword",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.oasis.opendocument.text",
+            "application/rtf",
+            "text/rtf",
             "application/vnd.ms-excel",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.oasis.opendocument.spreadsheet",
             "application/vnd.ms-powerpoint",
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/vnd.oasis.opendocument.presentation"
         )
     }
 }
@@ -106,6 +145,63 @@ data class TabStop(
     val posPt: Float,
     val align: TabAlign = TabAlign.LEFT,
     val leader: TabLeader = TabLeader.NONE
+)
+
+enum class PageNumberFormat {
+    DECIMAL,
+    LOWER_ROMAN,
+    UPPER_ROMAN,
+    LOWER_LETTER,
+    UPPER_LETTER;
+
+    fun format(number: Int): String {
+        val safe = number.coerceAtLeast(1)
+        return when (this) {
+            DECIMAL -> safe.toString()
+            LOWER_ROMAN -> toRomanNumeral(safe).lowercase(java.util.Locale.ROOT)
+            UPPER_ROMAN -> toRomanNumeral(safe)
+            LOWER_LETTER -> ('a'.code + ((safe - 1) % 26)).toChar().toString()
+            UPPER_LETTER -> ('A'.code + ((safe - 1) % 26)).toChar().toString()
+        }
+    }
+
+    companion object {
+        fun toRomanNumeral(num: Int): String {
+            val values = intArrayOf(1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1)
+            val symbols = arrayOf("M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I")
+            var n = num.coerceIn(1, 3999)
+            val sb = StringBuilder()
+            for (i in values.indices) {
+                while (n >= values[i]) {
+                    sb.append(symbols[i])
+                    n -= values[i]
+                }
+            }
+            return sb.toString()
+        }
+    }
+}
+
+data class WordSection(
+    /** Indeks blok (di [ParsedDocument.Word.blocks]) tempat section ini dimulai. */
+    val startBlockIndex: Int = 0,
+    val pageSettings: WordPageSettings = WordPageSettings(),
+    val pageNumberFormat: PageNumberFormat = PageNumberFormat.DECIMAL,
+    val startPageNumber: Int? = null,
+    val suppressFirstPageHeaderFooter: Boolean = false,
+    val headerBlocks: List<WordBlock> = emptyList(),
+    val footerBlocks: List<WordBlock> = emptyList(),
+    val firstPageHeaderBlocks: List<WordBlock> = emptyList(),
+    val firstPageFooterBlocks: List<WordBlock> = emptyList()
+)
+
+data class ResolvedWordPageSpec(
+    val pageIndex: Int,
+    val numericPageNumber: Int,
+    val formattedPageNumber: String,
+    val pageSettings: WordPageSettings,
+    val headerBlocks: List<WordBlock>,
+    val footerBlocks: List<WordBlock>
 )
 
 data class WordPageSettings(
@@ -153,7 +249,9 @@ sealed interface WordBlock {
     data class Table(
         val rows: List<List<List<Paragraph>>>,
         val hasBorders: Boolean = true,
-        val colWeightFractions: List<Float> = emptyList()
+        val colWeightFractions: List<Float> = emptyList(),
+        val cellColSpans: List<List<Int>> = emptyList(),
+        val cellShadingHex: List<List<String?>> = emptyList()
     ) : WordBlock
 
     data class Image(
@@ -161,10 +259,39 @@ sealed interface WordBlock {
         val description: String = "",
         val widthFraction: Float? = null,
         val aspectRatio: Float? = null,
-        val alignment: TextAlignMode = TextAlignMode.LEFT
+        val alignment: TextAlignMode = TextAlignMode.LEFT,
+        val spaceBeforePt: Float = 0f
     ) : WordBlock
 
     data object PageBreak : WordBlock
+}
+
+/** Halaman hasil pemisahan [WordBlock.PageBreak], beserta indeks blok pertamanya. */
+data class WordPageSlice(val startBlockIndex: Int, val blocks: List<WordBlock>)
+
+/**
+ * Memecah blok menjadi halaman. PageBreak berturut-turut tidak menghasilkan halaman kosong.
+ */
+fun splitWordBlocksIntoPages(blocks: List<WordBlock>): List<WordPageSlice> {
+    val pages = ArrayList<WordPageSlice>()
+    var current = ArrayList<WordBlock>()
+    var currentStart = 0
+    blocks.forEachIndexed { idx, block ->
+        if (block is WordBlock.PageBreak) {
+            if (current.isNotEmpty()) {
+                pages.add(WordPageSlice(currentStart, current))
+                current = ArrayList()
+            }
+            currentStart = idx + 1
+        } else {
+            if (current.isEmpty()) currentStart = idx
+            current.add(block)
+        }
+    }
+    if (current.isNotEmpty() || pages.isEmpty()) {
+        pages.add(WordPageSlice(if (current.isEmpty()) 0 else currentStart, current))
+    }
+    return pages
 }
 
 data class CellCoord(val row: Int, val col: Int)
@@ -272,8 +399,56 @@ sealed interface ParsedDocument {
         val note: String? = null,
         val pageSettings: WordPageSettings = WordPageSettings(),
         val headerBlocks: List<WordBlock> = emptyList(),
-        val footerBlocks: List<WordBlock> = emptyList()
-    ) : ParsedDocument
+        val footerBlocks: List<WordBlock> = emptyList(),
+        val sections: List<WordSection> = emptyList()
+    ) : ParsedDocument {
+        /**
+         * @param pageStartBlockIndices indeks blok pertama tiap halaman (hasil pemisahan PageBreak).
+         */
+        fun resolvePageSpecs(pageStartBlockIndices: List<Int>): List<ResolvedWordPageSpec> {
+            val starts = pageStartBlockIndices.ifEmpty { listOf(0) }
+            val safeCount = starts.size
+            if (sections.isEmpty()) {
+                return List(safeCount) { idx ->
+                    val num = idx + 1
+                    ResolvedWordPageSpec(
+                        pageIndex = idx,
+                        numericPageNumber = num,
+                        formattedPageNumber = num.toString(),
+                        pageSettings = pageSettings,
+                        headerBlocks = headerBlocks,
+                        footerBlocks = footerBlocks
+                    )
+                }
+            }
+            val result = ArrayList<ResolvedWordPageSpec>(safeCount)
+            var currentNum = 0
+            var prevSection: WordSection? = null
+            for (idx in 0 until safeCount) {
+                val blockStart = starts[idx]
+                val sec = sections.lastOrNull { it.startBlockIndex <= blockStart } ?: sections.first()
+                val isSectionStart = sec !== prevSection
+                currentNum = if (isSectionStart && sec.startPageNumber != null) {
+                    sec.startPageNumber.coerceAtLeast(1)
+                } else {
+                    currentNum + 1
+                }
+                prevSection = sec
+                val useFirstHf = isSectionStart && sec.suppressFirstPageHeaderFooter
+                result.add(
+                    ResolvedWordPageSpec(
+                        pageIndex = idx,
+                        numericPageNumber = currentNum,
+                        formattedPageNumber = sec.pageNumberFormat.format(currentNum),
+                        pageSettings = sec.pageSettings,
+                        headerBlocks = if (useFirstHf) sec.firstPageHeaderBlocks else sec.headerBlocks,
+                        footerBlocks = if (useFirstHf) sec.firstPageFooterBlocks else sec.footerBlocks
+                    )
+                )
+            }
+            return result
+        }
+    }
 
     data class Spreadsheet(
         override val fileName: String,
@@ -292,5 +467,14 @@ sealed interface ParsedDocument {
         val note: String? = null,
         val slideWidthPt: Float = 960f,
         val slideHeightPt: Float = 540f
+    ) : ParsedDocument
+
+    /** Dokumen Office (.doc/.docx/.odt/.rtf/.xls/.xlsx/.ods/.ppt/.pptx/.odp) dibuka via mesin LibreOfficeKit. */
+    data class OfficeNative(
+        override val fileName: String,
+        override val documentType: DocumentType,
+        override val fileSizeBytes: Long,
+        val workingFile: File,
+        val readOnly: Boolean = false
     ) : ParsedDocument
 }

@@ -26,7 +26,7 @@ class RecentDocumentsStore(private val context: Context) {
     private val recentsKey = stringPreferencesKey("recent_docs_json")
 
     val recentsFlow: Flow<List<RecentDocument>> = context.recentDocsDataStore.data.map { prefs ->
-        decodeList(prefs[recentsKey].orEmpty())
+        deduplicateRecents(decodeList(prefs[recentsKey].orEmpty()))
             .sortedWith(compareByDescending<RecentDocument> { it.isFavorite }.thenByDescending { it.lastOpenedMillis })
     }
 
@@ -38,8 +38,12 @@ class RecentDocumentsStore(private val context: Context) {
     ) {
         context.recentDocsDataStore.edit { prefs ->
             val current = decodeList(prefs[recentsKey].orEmpty()).toMutableList()
-            val existing = current.firstOrNull { it.uriString == uriString }
-            current.removeAll { it.uriString == uriString }
+            val matchingExisting = current.firstOrNull { item ->
+                item.uriString == uriString || isSameEphemeralDocument(item, uriString, fileName, documentType, fileSizeBytes)
+            }
+            current.removeAll { item ->
+                item.uriString == uriString || isSameEphemeralDocument(item, uriString, fileName, documentType, fileSizeBytes)
+            }
             current.add(
                 0,
                 RecentDocument(
@@ -48,10 +52,10 @@ class RecentDocumentsStore(private val context: Context) {
                     documentType = documentType,
                     fileSizeBytes = fileSizeBytes,
                     lastOpenedMillis = System.currentTimeMillis(),
-                    isFavorite = existing?.isFavorite ?: false
+                    isFavorite = matchingExisting?.isFavorite ?: false
                 )
             )
-            prefs[recentsKey] = encodeList(current.take(40))
+            prefs[recentsKey] = encodeList(deduplicateRecents(current).take(40))
         }
     }
 
@@ -66,8 +70,44 @@ class RecentDocumentsStore(private val context: Context) {
 
     suspend fun removeRecent(uriString: String) {
         context.recentDocsDataStore.edit { prefs ->
-            val updated = decodeList(prefs[recentsKey].orEmpty()).filterNot { it.uriString == uriString }
+            val current = decodeList(prefs[recentsKey].orEmpty())
+            val target = current.firstOrNull { it.uriString == uriString }
+            val updated = current.filterNot { item ->
+                item.uriString == uriString ||
+                    (target != null && isSameEphemeralDocument(item, target.uriString, target.fileName, target.documentType, target.fileSizeBytes))
+            }
             prefs[recentsKey] = encodeList(updated)
+        }
+    }
+
+    internal companion object {
+        internal fun isSameEphemeralDocument(
+            existing: RecentDocument,
+            newUri: String,
+            newName: String,
+            newType: DocumentType,
+            newSize: Long
+        ): Boolean {
+            if (existing.fileName != newName || existing.documentType != newType) return false
+            if (existing.fileSizeBytes != newSize && existing.fileSizeBytes > 0L && newSize > 0L) return false
+            return DocumentFileOps.isEphemeralUriString(existing.uriString) ||
+                DocumentFileOps.isEphemeralUriString(newUri)
+        }
+
+        internal fun deduplicateRecents(items: List<RecentDocument>): List<RecentDocument> {
+            val result = ArrayList<RecentDocument>(items.size)
+            for (item in items) {
+                val dupIdx = result.indexOfFirst { kept ->
+                    kept.uriString == item.uriString ||
+                        isSameEphemeralDocument(kept, item.uriString, item.fileName, item.documentType, item.fileSizeBytes)
+                }
+                if (dupIdx < 0) {
+                    result.add(item)
+                } else if (item.isFavorite && !result[dupIdx].isFavorite) {
+                    result[dupIdx] = result[dupIdx].copy(isFavorite = true)
+                }
+            }
+            return result
         }
     }
 

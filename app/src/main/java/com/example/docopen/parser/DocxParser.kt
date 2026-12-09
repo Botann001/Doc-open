@@ -2,6 +2,7 @@ package com.example.docopen.parser
 
 import com.example.docopen.model.DocFontFamily
 import com.example.docopen.model.DocumentType
+import com.example.docopen.model.PageNumberFormat
 import com.example.docopen.model.ParsedDocument
 import com.example.docopen.model.TabAlign
 import com.example.docopen.model.TabLeader
@@ -10,6 +11,7 @@ import com.example.docopen.model.TextAlignMode
 import com.example.docopen.model.TextRun
 import com.example.docopen.model.WordBlock
 import com.example.docopen.model.WordPageSettings
+import com.example.docopen.model.WordSection
 import org.w3c.dom.Element
 import org.w3c.dom.Node
 
@@ -28,6 +30,8 @@ object DocxParser {
         val headingLevel: Int = 0,
         val bold: Boolean? = null,
         val italic: Boolean? = null,
+        val underline: Boolean? = null,
+        val allCaps: Boolean? = null,
         val fontSizeSp: Float? = null,
         val fontFamily: DocFontFamily? = null,
         val colorHex: String? = null,
@@ -37,6 +41,7 @@ object DocxParser {
         val ilvl: Int? = null,
         val indentLeftPt: Float? = null,
         val firstLineIndentPt: Float? = null,
+        val hangingIndentPt: Float? = null,
         val tabStops: List<TabStop> = emptyList()
     )
 
@@ -49,6 +54,7 @@ object DocxParser {
     private data class NumLevelDef(
         val numFmt: String,
         val start: Int,
+        val lvlText: String? = null,
         val indentLeftPt: Float? = null,
         val hangingPt: Float? = null
     )
@@ -57,7 +63,10 @@ object DocxParser {
         val relId: String,
         val widthFraction: Float?,
         val aspectRatio: Float?,
-        val description: String
+        val description: String,
+        /** Perataan dari posisi gambar anchored (wp:positionH), menimpa perataan paragraf. */
+        val alignmentOverride: TextAlignMode? = null,
+        val spaceBeforePt: Float = 0f
     )
 
     private data class SectProps(
@@ -66,11 +75,24 @@ object DocxParser {
         val defaultFooterRelId: String?
     )
 
+    private data class SectInfo(
+        val pageSettings: WordPageSettings,
+        val headerDefault: String?,
+        val footerDefault: String?,
+        val headerFirst: String?,
+        val footerFirst: String?,
+        val titlePg: Boolean,
+        val pageNumberFormat: PageNumberFormat,
+        val pageNumberStart: Int?
+    )
+
     private class FieldTracker {
         var state = 0 // 0=none, 1=instr, 2=result
         val instr = StringBuilder()
         var token: String? = null
         var tokenEmitted = false
+        /** Paragraf TOC / Daftar Gambar: style karakter Hyperlink tidak ditampilkan biru bergaris. */
+        var suppressHyperlinkStyle = false
     }
 
     fun parse(fileName: String, bytes: ByteArray): ParsedDocument.Word {
@@ -101,16 +123,55 @@ object DocxParser {
             sectProps.pageSettings.marginLeftPt -
             sectProps.pageSettings.marginRightPt).coerceAtLeast(200f)) * EMU_PER_POINT
 
+        // Parse body anak per anak agar batas section (w:pPr/w:sectPr) tercatat sebagai indeks blok.
         val blocks = ArrayList<WordBlock>()
-        parseBodyChildren(
-            parent = body,
-            outBlocks = blocks,
-            media = media,
-            parsedStyles = parsedStyles,
-            numbering = numbering,
-            listCounters = listCounters,
-            contentWidthEmu = contentWidthEmu
-        )
+        val sectionStarts = arrayListOf(0)
+        val sectPrsInOrder = ArrayList<Element>()
+        var pendingAnchorClearancePt = 0f
+        var bodyNode: Node? = body.firstChild
+        while (bodyNode != null) {
+            if (bodyNode is Element && bodyNode.localTagName() != "sectPr") {
+                val beforeSize = blocks.size
+                parseBodyNode(bodyNode, blocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
+                val paraSect = if (bodyNode.localTagName() == "p") {
+                    bodyNode.firstChildElement("pPr")?.firstChildElement("sectPr")
+                } else {
+                    null
+                }
+                val added = blocks.subList(beforeSize, blocks.size)
+                if (pendingAnchorClearancePt >= 10f &&
+                    paraSect == null &&
+                    added.size == 1 &&
+                    added[0] is WordBlock.Paragraph
+                ) {
+                    val emptyP = added[0] as WordBlock.Paragraph
+                    if (emptyP.runs.isEmpty() && emptyP.listPrefix.isNullOrEmpty()) {
+                        val lineH = ((emptyP.defaultFontSizePt ?: sectProps.pageSettings.defaultFontSizePt) *
+                            emptyP.lineSpacingMultiplier + emptyP.spaceBeforePt + emptyP.spaceAfterPt).coerceAtLeast(12f)
+                        blocks.removeAt(beforeSize)
+                        pendingAnchorClearancePt = (pendingAnchorClearancePt - lineH).coerceAtLeast(0f)
+                    } else {
+                        pendingAnchorClearancePt = 0f
+                    }
+                } else {
+                    val anchorImg = added.filterIsInstance<WordBlock.Image>()
+                        .maxByOrNull { it.spaceBeforePt }
+                    pendingAnchorClearancePt = if (anchorImg != null && anchorImg.spaceBeforePt >= 14f &&
+                        added.none { it is WordBlock.Paragraph && it.runs.isNotEmpty() }
+                    ) {
+                        (anchorImg.spaceBeforePt - 16f).coerceAtLeast(0f)
+                    } else {
+                        0f
+                    }
+                }
+                if (paraSect != null) {
+                    sectPrsInOrder.add(paraSect)
+                    sectionStarts.add(blocks.size)
+                }
+            }
+            bodyNode = bodyNode.nextSibling
+        }
+        body.firstChildElement("sectPr")?.let { sectPrsInOrder.add(it) }
 
         val headerBlocks = parseHeaderFooter(
             relId = sectProps.defaultHeaderRelId,
@@ -131,6 +192,17 @@ object DocxParser {
             contentWidthEmu = contentWidthEmu
         )
 
+        val sections = buildSections(
+            sectPrsInOrder = sectPrsInOrder,
+            sectionStarts = sectionStarts,
+            parsedStyles = parsedStyles,
+            rels = rels,
+            entries = entries,
+            media = media,
+            numbering = numbering,
+            contentWidthEmu = contentWidthEmu
+        )
+
         return ParsedDocument.Word(
             fileName = fileName,
             documentType = DocumentType.DOCX,
@@ -139,7 +211,103 @@ object DocxParser {
             media = media,
             pageSettings = sectProps.pageSettings,
             headerBlocks = headerBlocks,
-            footerBlocks = footerBlocks
+            footerBlocks = footerBlocks,
+            sections = sections
+        )
+    }
+
+    /**
+     * Membangun daftar section: format/awal nomor halaman (w:pgNumType), w:titlePg, ukuran halaman,
+     * serta header/footer per section. Referensi header/footer yang tidak ditulis diwarisi dari
+     * section sebelumnya (sesuai perilaku Word).
+     */
+    private fun buildSections(
+        sectPrsInOrder: List<Element>,
+        sectionStarts: List<Int>,
+        parsedStyles: ParsedStyles,
+        rels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        media: MutableMap<String, ByteArray>,
+        numbering: Map<String, Map<Int, NumLevelDef>>,
+        contentWidthEmu: Float
+    ): List<WordSection> {
+        if (sectPrsInOrder.isEmpty()) return emptyList()
+        val normalStyle = parsedStyles.defaultParagraphStyleId?.let { parsedStyles.styles[it] }
+        val defaultFont = normalStyle?.fontFamily ?: parsedStyles.docDefaults.fontFamily ?: DocFontFamily.DEFAULT
+        val defaultSize = normalStyle?.fontSizeSp ?: parsedStyles.docDefaults.fontSizeSp ?: 11f
+
+        val hfCache = HashMap<String, List<WordBlock>>()
+        fun hf(relId: String?): List<WordBlock> {
+            if (relId == null) return emptyList()
+            return hfCache.getOrPut(relId) {
+                parseHeaderFooter(relId, rels, entries, media, parsedStyles, numbering, contentWidthEmu)
+            }
+        }
+
+        var hDef: String? = null
+        var fDef: String? = null
+        var hFirst: String? = null
+        var fFirst: String? = null
+        val result = ArrayList<WordSection>()
+        for (i in sectionStarts.indices) {
+            val sectEl = sectPrsInOrder.getOrNull(i) ?: sectPrsInOrder.last()
+            val info = parseSectInfo(sectEl, defaultFont, defaultSize)
+            hDef = info.headerDefault ?: hDef
+            fDef = info.footerDefault ?: fDef
+            hFirst = info.headerFirst ?: hFirst
+            fFirst = info.footerFirst ?: fFirst
+            result.add(
+                WordSection(
+                    startBlockIndex = sectionStarts[i],
+                    pageSettings = info.pageSettings,
+                    pageNumberFormat = info.pageNumberFormat,
+                    startPageNumber = info.pageNumberStart,
+                    suppressFirstPageHeaderFooter = info.titlePg,
+                    headerBlocks = hf(hDef),
+                    footerBlocks = hf(fDef),
+                    firstPageHeaderBlocks = hf(hFirst),
+                    firstPageFooterBlocks = hf(fFirst)
+                )
+            )
+        }
+        return result
+    }
+
+    private fun parseSectInfo(sectPr: Element?, defaultFont: DocFontFamily, defaultSize: Float): SectInfo {
+        val pgSz = sectPr?.firstChildElement("pgSz")
+        val pgMar = sectPr?.firstChildElement("pgMar")
+        val pageSettings = WordPageSettings(
+            pageWidthPt = pgSz?.attrAnyNs("w")?.toFloatOrNull()?.div(20f)?.coerceIn(300f, 1200f) ?: 595f,
+            pageHeightPt = pgSz?.attrAnyNs("h")?.toFloatOrNull()?.div(20f)?.coerceIn(300f, 1800f) ?: 842f,
+            marginTopPt = pgMar?.attrAnyNs("top")?.toFloatOrNull()?.div(20f)?.coerceIn(12f, 180f) ?: 72f,
+            marginBottomPt = pgMar?.attrAnyNs("bottom")?.toFloatOrNull()?.div(20f)?.coerceIn(12f, 180f) ?: 72f,
+            marginLeftPt = pgMar?.attrAnyNs("left")?.toFloatOrNull()?.div(20f)?.coerceIn(12f, 180f) ?: 72f,
+            marginRightPt = pgMar?.attrAnyNs("right")?.toFloatOrNull()?.div(20f)?.coerceIn(12f, 180f) ?: 72f,
+            defaultFontFamily = defaultFont,
+            defaultFontSizePt = defaultSize
+        )
+        fun ref(tag: String, type: String): String? = sectPr?.childElements(tag)
+            ?.firstOrNull { (it.attrAnyNs("type") ?: "default") == type }
+            ?.attrAnyNs("id")
+        val titlePgEl = sectPr?.firstChildElement("titlePg")
+        val titlePg = titlePgEl != null && titlePgEl.attrAnyNs("val").let { it != "0" && it != "false" }
+        val pgNumType = sectPr?.firstChildElement("pgNumType")
+        val fmt = when (pgNumType?.attrAnyNs("fmt")) {
+            "lowerRoman" -> PageNumberFormat.LOWER_ROMAN
+            "upperRoman" -> PageNumberFormat.UPPER_ROMAN
+            "lowerLetter" -> PageNumberFormat.LOWER_LETTER
+            "upperLetter" -> PageNumberFormat.UPPER_LETTER
+            else -> PageNumberFormat.DECIMAL
+        }
+        return SectInfo(
+            pageSettings = pageSettings,
+            headerDefault = ref("headerReference", "default"),
+            footerDefault = ref("footerReference", "default"),
+            headerFirst = ref("headerReference", "first"),
+            footerFirst = ref("footerReference", "first"),
+            titlePg = titlePg,
+            pageNumberFormat = fmt,
+            pageNumberStart = pgNumType?.attrAnyNs("start")?.toIntOrNull()
         )
     }
 
@@ -250,6 +418,8 @@ object DocxParser {
         val docDefaults = StyleDef(
             bold = parseTriStateBool(defRPr, "b"),
             italic = parseTriStateBool(defRPr, "i"),
+            underline = defRPr?.firstChildElement("u")?.let { it.attrAnyNs("val") != "none" },
+            allCaps = parseTriStateBool(defRPr, "caps"),
             fontSizeSp = defRPr?.firstChildElement("sz")?.attrAnyNs("val")?.toFloatOrNull()?.let { (it / 2f).coerceIn(8f, 48f) },
             fontFamily = parseFontFamily(defRPr?.firstChildElement("rFonts")),
             colorHex = parseColorHex(defRPr?.firstChildElement("color")?.attrAnyNs("val")),
@@ -276,6 +446,8 @@ object DocxParser {
             val alignment = pPr?.firstChildElement("jc")?.attrAnyNs("val")?.let { parseAlignment(it) }
             val bold = parseTriStateBool(rPr, "b")
             val italic = parseTriStateBool(rPr, "i")
+            val underline = rPr?.firstChildElement("u")?.let { it.attrAnyNs("val") != "none" }
+            val allCaps = parseTriStateBool(rPr, "caps")
             val sz = rPr?.firstChildElement("sz")?.attrAnyNs("val")?.toFloatOrNull()?.let { (it / 2f).coerceIn(8f, 48f) }
             val fontFamily = parseFontFamily(rPr?.firstChildElement("rFonts"))
             val color = parseColorHex(rPr?.firstChildElement("color")?.attrAnyNs("val"))
@@ -286,6 +458,7 @@ object DocxParser {
             val indEl = pPr?.firstChildElement("ind")
             val indLeft = indEl?.attrAnyNs("left")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 180f)
             val firstLine = indEl?.attrAnyNs("firstLine")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 140f)
+            val hanging = indEl?.attrAnyNs("hanging")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 90f)
             val tabs = parseTabStops(pPr?.firstChildElement("tabs"))
 
             rawStyles[styleId] = StyleDef(
@@ -293,6 +466,8 @@ object DocxParser {
                 headingLevel = headingLevel,
                 bold = bold,
                 italic = italic,
+                underline = underline,
+                allCaps = allCaps,
                 fontSizeSp = sz,
                 fontFamily = fontFamily,
                 colorHex = color,
@@ -302,6 +477,7 @@ object DocxParser {
                 ilvl = ilvl,
                 indentLeftPt = indLeft,
                 firstLineIndentPt = firstLine,
+                hangingIndentPt = hanging,
                 tabStops = tabs
             )
         }
@@ -324,6 +500,8 @@ object DocxParser {
                     headingLevel = if (raw.headingLevel > 0) raw.headingLevel else parent.headingLevel,
                     bold = raw.bold ?: parent.bold,
                     italic = raw.italic ?: parent.italic,
+                    underline = raw.underline ?: parent.underline,
+                    allCaps = raw.allCaps ?: parent.allCaps,
                     fontSizeSp = raw.fontSizeSp ?: parent.fontSizeSp,
                     fontFamily = raw.fontFamily ?: parent.fontFamily,
                     colorHex = raw.colorHex ?: parent.colorHex,
@@ -336,7 +514,8 @@ object DocxParser {
                     numId = raw.numId ?: parent.numId,
                     ilvl = raw.ilvl ?: parent.ilvl,
                     indentLeftPt = raw.indentLeftPt ?: parent.indentLeftPt,
-                    firstLineIndentPt = raw.firstLineIndentPt ?: parent.firstLineIndentPt,
+                    firstLineIndentPt = raw.firstLineIndentPt ?: if (raw.hangingIndentPt != null) null else parent.firstLineIndentPt,
+                    hangingIndentPt = raw.hangingIndentPt ?: if (raw.firstLineIndentPt != null) null else parent.hangingIndentPt,
                     tabStops = raw.tabStops.ifEmpty { parent.tabStops }
                 )
             }
@@ -359,10 +538,11 @@ object DocxParser {
                 val ilvl = lvlEl.attrAnyNs("ilvl")?.toIntOrNull() ?: 0
                 val fmt = lvlEl.firstChildElement("numFmt")?.attrAnyNs("val") ?: "bullet"
                 val start = lvlEl.firstChildElement("start")?.attrAnyNs("val")?.toIntOrNull() ?: 1
+                val lvlText = lvlEl.firstChildElement("lvlText")?.attrAnyNs("val")
                 val lvlInd = lvlEl.firstChildElement("pPr")?.firstChildElement("ind")
                 val lvlLeft = lvlInd?.attrAnyNs("left")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 180f)
                 val lvlHanging = lvlInd?.attrAnyNs("hanging")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 90f)
-                lvls[ilvl] = NumLevelDef(fmt, start, lvlLeft, lvlHanging)
+                lvls[ilvl] = NumLevelDef(fmt, start, lvlText, lvlLeft, lvlHanging)
             }
             abstractDefs[absId] = lvls
         }
@@ -403,24 +583,36 @@ object DocxParser {
         var node: Node? = parent.firstChild
         while (node != null) {
             if (node is Element) {
-                when (node.localTagName()) {
-                    "p" -> parseParagraph(node, outBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
-                    "tbl" -> parseTable(node, outBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
-                    "sdt" -> {
-                        val content = node.firstChildElement("sdtContent")
-                        if (content != null) {
-                            parseBodyChildren(content, outBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
-                        }
-                    }
-                    "AlternateContent" -> {
-                        val choice = node.firstChildElement("Choice")
-                        if (choice != null) {
-                            parseBodyChildren(choice, outBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
-                        }
-                    }
-                }
+                parseBodyNode(node, outBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
             }
             node = node.nextSibling
+        }
+    }
+
+    private fun parseBodyNode(
+        node: Element,
+        outBlocks: MutableList<WordBlock>,
+        media: Map<String, ByteArray>,
+        parsedStyles: ParsedStyles,
+        numbering: Map<String, Map<Int, NumLevelDef>>,
+        listCounters: MutableMap<Pair<String, Int>, Int>,
+        contentWidthEmu: Float
+    ) {
+        when (node.localTagName()) {
+            "p" -> parseParagraph(node, outBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
+            "tbl" -> parseTable(node, outBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
+            "sdt" -> {
+                val content = node.firstChildElement("sdtContent")
+                if (content != null) {
+                    parseBodyChildren(content, outBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
+                }
+            }
+            "AlternateContent" -> {
+                val choice = node.firstChildElement("Choice")
+                if (choice != null) {
+                    parseBodyChildren(choice, outBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
+                }
+            }
         }
     }
 
@@ -448,6 +640,8 @@ object DocxParser {
             ?: styleDef?.bold ?: normalStyle?.bold ?: docDef.bold ?: false
         val defaultItalic = parseTriStateBool(pRPr, "i")
             ?: styleDef?.italic ?: normalStyle?.italic ?: docDef.italic ?: false
+        val defaultCaps = parseTriStateBool(pRPr, "caps")
+            ?: styleDef?.allCaps ?: normalStyle?.allCaps ?: docDef.allCaps ?: false
         val styleExplicitSize = pRPr?.firstChildElement("sz")?.attrAnyNs("val")?.toFloatOrNull()?.let { (it / 2f).coerceIn(8f, 48f) }
             ?: styleDef?.fontSizeSp ?: normalStyle?.fontSizeSp ?: docDef.fontSizeSp
         val defaultFontFamily = parseFontFamily(pRPr?.firstChildElement("rFonts"))
@@ -470,10 +664,16 @@ object DocxParser {
         val indEl = pPr?.firstChildElement("ind")
         val indLeftPt = indEl?.attrAnyNs("left")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 180f)
             ?: styleDef?.indentLeftPt ?: numDef?.indentLeftPt ?: 0f
-        val firstLinePt = indEl?.attrAnyNs("firstLine")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 140f)
-            ?: styleDef?.firstLineIndentPt ?: 0f
-        val hangingPt = indEl?.attrAnyNs("hanging")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 90f)
-            ?: (if (listPrefix != null) numDef?.hangingPt ?: 14f else 0f)
+        val explicitHanging = indEl?.attrAnyNs("hanging")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 90f)
+        val explicitFirstLine = indEl?.attrAnyNs("firstLine")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 140f)
+        val firstLinePt = explicitFirstLine
+            ?: (if (explicitHanging != null) 0f else styleDef?.firstLineIndentPt ?: 0f)
+        // Prioritas Word: paragraf langsung > numbering > style. firstLine eksplisit membatalkan hanging style.
+        val hangingPt = explicitHanging ?: when {
+            listPrefix != null -> numDef?.hangingPt ?: styleDef?.hangingIndentPt ?: 14f
+            explicitFirstLine != null -> 0f
+            else -> styleDef?.hangingIndentPt ?: 0f
+        }
         val indentLevel = if (indLeftPt > 0f) 0 else ilvl
 
         val tabStops = parseTabStops(pPr?.firstChildElement("tabs")).ifEmpty { styleDef?.tabStops.orEmpty() }
@@ -485,22 +685,28 @@ object DocxParser {
         if (hasPageBreakBefore && outBlocks.isNotEmpty() && outBlocks.last() !is WordBlock.PageBreak) {
             outBlocks.add(WordBlock.PageBreak)
         }
-        val hasSectionBreak = pPr?.firstChildElement("sectPr") != null
+        val sectPrEl = pPr?.firstChildElement("sectPr")
+        val sectType = sectPrEl?.firstChildElement("type")?.attrAnyNs("val")?.lowercase()
+        val hasSectionBreak = sectPrEl != null && sectType != "continuous"
 
         val runs = ArrayList<TextRun>()
         val embeddedImages = ArrayList<ExtractedImage>()
         var hasPageBreakAfter = false
         var sawPageBreakBeforeContent = false
         var imageBeforeText = false
-        val fieldTracker = FieldTracker()
+        val fieldTracker = FieldTracker().apply {
+            suppressHyperlinkStyle = isTocStyle(styleVal)
+        }
 
         collectRunsAndImages(
             container = pEl,
             runs = runs,
             embeddedImages = embeddedImages,
             media = media,
+            parsedStyles = parsedStyles,
             defaultBold = defaultBold,
             defaultItalic = defaultItalic,
+            defaultCaps = defaultCaps,
             defaultFontSize = styleExplicitSize,
             defaultFontFamily = defaultFontFamily,
             defaultColor = defaultColor,
@@ -551,7 +757,8 @@ object DocxParser {
                 description = img.description,
                 widthFraction = img.widthFraction,
                 aspectRatio = img.aspectRatio,
-                alignment = alignment
+                alignment = img.alignmentOverride ?: alignment,
+                spaceBeforePt = img.spaceBeforePt
             )
         }
 
@@ -576,7 +783,8 @@ object DocxParser {
         listCounters: MutableMap<Pair<String, Int>, Int>
     ): String? {
         if (!hasNumPr || numId == "0") return null
-        val def = numId?.let { numbering[it]?.get(ilvl) }
+        val levels = numId?.let { numbering[it] }
+        val def = levels?.get(ilvl)
         if (def == null || def.numFmt == "bullet" || def.numFmt == "none") {
             return if (def?.numFmt == "none") null else "• "
         }
@@ -585,13 +793,27 @@ object DocxParser {
         listCounters[key] = nextNum
         // In multilevel lists, advancing a higher level (e.g. ilvl=0) resets deeper levels (ilvl=1,2,...)
         listCounters.keys.removeAll { it.first == numId && it.second > ilvl }
-        return when (def.numFmt) {
-            "lowerLetter" -> "${('a'.code + ((nextNum - 1) % 26)).toChar()}. "
-            "upperLetter" -> "${('A'.code + ((nextNum - 1) % 26)).toChar()}. "
-            "lowerRoman" -> "${toRoman(nextNum).lowercase()}. "
-            "upperRoman" -> "${toRoman(nextNum)}. "
-            else -> "$nextNum. "
+
+        val pattern = def.lvlText
+        if (!pattern.isNullOrBlank() && pattern.contains('%')) {
+            val formatted = Regex("%([1-9])").replace(pattern) { match ->
+                val refLvl = (match.groupValues[1].toIntOrNull() ?: 1) - 1
+                val refDef = levels[refLvl]
+                val refVal = listCounters[numId to refLvl] ?: (refDef?.start ?: 1)
+                formatSingleListNumber(refVal, refDef?.numFmt ?: "decimal")
+            }
+            return if (formatted.endsWith(" ")) formatted else "$formatted "
         }
+
+        return "${formatSingleListNumber(nextNum, def.numFmt)}. "
+    }
+
+    private fun formatSingleListNumber(value: Int, numFmt: String): String = when (numFmt) {
+        "lowerLetter" -> ('a'.code + ((value - 1).coerceAtLeast(0) % 26)).toChar().toString()
+        "upperLetter" -> ('A'.code + ((value - 1).coerceAtLeast(0) % 26)).toChar().toString()
+        "lowerRoman" -> toRoman(value).lowercase()
+        "upperRoman" -> toRoman(value)
+        else -> value.toString()
     }
 
     private fun toRoman(num: Int): String {
@@ -613,8 +835,10 @@ object DocxParser {
         runs: MutableList<TextRun>,
         embeddedImages: MutableList<ExtractedImage>,
         media: Map<String, ByteArray>,
+        parsedStyles: ParsedStyles,
         defaultBold: Boolean,
         defaultItalic: Boolean,
+        defaultCaps: Boolean,
         defaultFontSize: Float?,
         defaultFontFamily: DocFontFamily,
         defaultColor: String?,
@@ -633,8 +857,10 @@ object DocxParser {
                         runs = runs,
                         embeddedImages = embeddedImages,
                         media = media,
+                        parsedStyles = parsedStyles,
                         defaultBold = defaultBold,
                         defaultItalic = defaultItalic,
+                        defaultCaps = defaultCaps,
                         defaultFontSize = defaultFontSize,
                         defaultFontFamily = defaultFontFamily,
                         defaultColor = defaultColor,
@@ -644,17 +870,30 @@ object DocxParser {
                         onRenderedPageBreak = onRenderedPageBreak,
                         onImageEncountered = onImageEncountered
                     )
-                    "hyperlink", "ins", "smartTag", "fldSimple" -> collectRunsAndImages(
-                        node, runs, embeddedImages, media, defaultBold, defaultItalic, defaultFontSize,
-                        defaultFontFamily, defaultColor, contentWidthEmu, fieldTracker,
+                    "hyperlink" -> {
+                        val prevSuppress = fieldTracker.suppressHyperlinkStyle
+                        val anchor = node.attrAnyNs("anchor")
+                        if (anchor?.startsWith("_Toc", ignoreCase = true) == true || hasDescendantElement(node, "webHidden")) {
+                            fieldTracker.suppressHyperlinkStyle = true
+                        }
+                        collectRunsAndImages(
+                            node, runs, embeddedImages, media, parsedStyles, defaultBold, defaultItalic, defaultCaps,
+                            defaultFontSize, defaultFontFamily, defaultColor, contentWidthEmu, fieldTracker,
+                            onExplicitPageBreak, onRenderedPageBreak, onImageEncountered
+                        )
+                        fieldTracker.suppressHyperlinkStyle = prevSuppress
+                    }
+                    "ins", "smartTag", "fldSimple" -> collectRunsAndImages(
+                        node, runs, embeddedImages, media, parsedStyles, defaultBold, defaultItalic, defaultCaps,
+                        defaultFontSize, defaultFontFamily, defaultColor, contentWidthEmu, fieldTracker,
                         onExplicitPageBreak, onRenderedPageBreak, onImageEncountered
                     )
                     "sdt" -> {
                         val content = node.firstChildElement("sdtContent")
                         if (content != null) {
                             collectRunsAndImages(
-                                content, runs, embeddedImages, media, defaultBold, defaultItalic, defaultFontSize,
-                                defaultFontFamily, defaultColor, contentWidthEmu, fieldTracker,
+                                content, runs, embeddedImages, media, parsedStyles, defaultBold, defaultItalic, defaultCaps,
+                                defaultFontSize, defaultFontFamily, defaultColor, contentWidthEmu, fieldTracker,
                                 onExplicitPageBreak, onRenderedPageBreak, onImageEncountered
                             )
                         }
@@ -663,8 +902,8 @@ object DocxParser {
                         val choice = node.firstChildElement("Choice")
                         if (choice != null) {
                             collectRunsAndImages(
-                                choice, runs, embeddedImages, media, defaultBold, defaultItalic, defaultFontSize,
-                                defaultFontFamily, defaultColor, contentWidthEmu, fieldTracker,
+                                choice, runs, embeddedImages, media, parsedStyles, defaultBold, defaultItalic, defaultCaps,
+                                defaultFontSize, defaultFontFamily, defaultColor, contentWidthEmu, fieldTracker,
                                 onExplicitPageBreak, onRenderedPageBreak, onImageEncountered
                             )
                         }
@@ -680,8 +919,10 @@ object DocxParser {
         runs: MutableList<TextRun>,
         embeddedImages: MutableList<ExtractedImage>,
         media: Map<String, ByteArray>,
+        parsedStyles: ParsedStyles,
         defaultBold: Boolean,
         defaultItalic: Boolean,
+        defaultCaps: Boolean,
         defaultFontSize: Float?,
         defaultFontFamily: DocFontFamily,
         defaultColor: String?,
@@ -697,15 +938,29 @@ object DocxParser {
             return
         }
 
-        val bold = parseTriStateBool(rPr, "b") ?: defaultBold
-        val italic = parseTriStateBool(rPr, "i") ?: defaultItalic
-        val underlineVal = rPr?.firstChildElement("u")?.attrAnyNs("val")
-        val underline = rPr?.firstChildElement("u") != null && underlineVal != "none"
+        val rStyleId = rPr?.firstChildElement("rStyle")?.attrAnyNs("val")
+        val hasWebHidden = rPr?.firstChildElement("webHidden") != null
+        val ignoreHyperlinkCharStyle = (fieldTracker.suppressHyperlinkStyle || hasWebHidden) &&
+            rStyleId != null && (rStyleId.equals("Hyperlink", ignoreCase = true) ||
+            rStyleId.equals("FollowedHyperlink", ignoreCase = true))
+        val charStyle = if (ignoreHyperlinkCharStyle) null else rStyleId?.let { parsedStyles.styles[it] }
+        val bold = parseTriStateBool(rPr, "b") ?: charStyle?.bold ?: defaultBold
+        val italic = parseTriStateBool(rPr, "i") ?: charStyle?.italic ?: defaultItalic
+        val allCaps = parseTriStateBool(rPr, "caps") ?: charStyle?.allCaps ?: defaultCaps
+        val underlineEl = rPr?.firstChildElement("u")
+        val underline = if (underlineEl != null) {
+            underlineEl.attrAnyNs("val") != "none"
+        } else {
+            charStyle?.underline ?: false
+        }
         val strike = parseTriStateBool(rPr, "strike") ?: false
-        val colorHex = parseColorHex(rPr?.firstChildElement("color")?.attrAnyNs("val")) ?: defaultColor
+        val colorHex = parseColorHex(rPr?.firstChildElement("color")?.attrAnyNs("val"))
+            ?: charStyle?.colorHex ?: defaultColor
         val szHalfPt = rPr?.firstChildElement("sz")?.attrAnyNs("val")?.toFloatOrNull()
-        val fontSizeSp = szHalfPt?.let { (it / 2f).coerceIn(8f, 48f) } ?: defaultFontSize
-        val fontFamily = parseFontFamily(rPr?.firstChildElement("rFonts")) ?: defaultFontFamily
+        val fontSizeSp = szHalfPt?.let { (it / 2f).coerceIn(8f, 48f) }
+            ?: charStyle?.fontSizeSp ?: defaultFontSize
+        val fontFamily = parseFontFamily(rPr?.firstChildElement("rFonts"))
+            ?: charStyle?.fontFamily ?: defaultFontFamily
 
         val textSb = StringBuilder()
         var node: Node? = rEl.firstChild
@@ -784,9 +1039,11 @@ object DocxParser {
         }
 
         if (textSb.isNotEmpty()) {
+            val rawStr = textSb.toString()
+            val finalStr = if (allCaps) rawStr.uppercase(java.util.Locale.ROOT) else rawStr
             runs.add(
                 TextRun(
-                    text = textSb.toString(),
+                    text = finalStr,
                     bold = bold,
                     italic = italic,
                     underline = underline,
@@ -808,9 +1065,54 @@ object DocxParser {
         var cxEmu: Float? = null
         var cyEmu: Float? = null
         var descr = ""
+        var anchorAlignText: String? = null
+        var anchorPosHOffsetEmu: Float? = null
+        var anchorPosHRelFrom: String? = null
+        var anchorSpaceBeforePt = 0f
+
+        fun resolveAnchorAlignment(): TextAlignMode? {
+            return when (anchorAlignText) {
+                "center" -> TextAlignMode.CENTER
+                "right", "outside" -> TextAlignMode.RIGHT
+                "left", "inside" -> TextAlignMode.LEFT
+                else -> {
+                    val posH = anchorPosHOffsetEmu
+                    val width = cxEmu
+                    if (posH != null && width != null && contentWidthEmu > 0f &&
+                        (anchorPosHRelFrom == "column" || anchorPosHRelFrom == "margin")
+                    ) {
+                        val centerRatio = (posH + width / 2f) / contentWidthEmu
+                        when {
+                            centerRatio in 0.38f..0.62f -> TextAlignMode.CENTER
+                            posH > contentWidthEmu * 0.45f -> TextAlignMode.RIGHT
+                            else -> null
+                        }
+                    } else {
+                        null
+                    }
+                }
+            }
+        }
 
         fun findExtentAndBlip(el: Element) {
             when (el.localTagName()) {
+                "anchor" -> {
+                    val posH = el.firstChildElement("positionH")
+                    if (posH != null) {
+                        anchorPosHRelFrom = posH.attrAnyNs("relativeFrom")?.lowercase()
+                        anchorAlignText = posH.firstChildElement("align")?.textContent?.trim()?.lowercase()
+                        anchorPosHOffsetEmu = posH.firstChildElement("posOffset")?.textContent?.trim()?.toFloatOrNull()
+                    }
+                    val behindDoc = el.attrAnyNs("behindDoc").let { it == "1" || it.equals("true", ignoreCase = true) }
+                    val posV = el.firstChildElement("positionV")
+                    if (!behindDoc && posV != null) {
+                        val relV = posV.attrAnyNs("relativeFrom")?.lowercase()
+                        val offsetV = posV.firstChildElement("posOffset")?.textContent?.trim()?.toFloatOrNull()
+                        if ((relV == "paragraph" || relV == "line") && offsetV != null && offsetV > 0f) {
+                            anchorSpaceBeforePt = (offsetV / EMU_PER_POINT).coerceIn(0f, 140f)
+                        }
+                    }
+                }
                 "extent" -> {
                     val cx = el.getAttribute("cx").toFloatOrNull()
                     val cy = el.getAttribute("cy").toFloatOrNull()
@@ -826,13 +1128,31 @@ object DocxParser {
                     if (embed != null && media.containsKey(embed)) {
                         val widthFraction = cxEmu?.let { (it / contentWidthEmu).coerceIn(0.12f, 1f) }
                         val aspect = if (cxEmu != null && cyEmu != null && cyEmu!! > 0f) cxEmu!! / cyEmu!! else null
-                        embeddedImages.add(ExtractedImage(embed, widthFraction, aspect, descr))
+                        embeddedImages.add(
+                            ExtractedImage(
+                                relId = embed,
+                                widthFraction = widthFraction,
+                                aspectRatio = aspect,
+                                description = descr,
+                                alignmentOverride = resolveAnchorAlignment(),
+                                spaceBeforePt = anchorSpaceBeforePt
+                            )
+                        )
                     }
                 }
                 "imagedata" -> {
                     val rid = el.attrAnyNs("id")
                     if (rid != null && media.containsKey(rid)) {
-                        embeddedImages.add(ExtractedImage(rid, null, null, descr))
+                        embeddedImages.add(
+                            ExtractedImage(
+                                relId = rid,
+                                widthFraction = null,
+                                aspectRatio = null,
+                                description = descr,
+                                alignmentOverride = resolveAnchorAlignment(),
+                                spaceBeforePt = anchorSpaceBeforePt
+                            )
+                        )
                     }
                 }
             }
@@ -843,6 +1163,26 @@ object DocxParser {
             }
         }
         findExtentAndBlip(rootEl)
+    }
+
+    private fun isTocStyle(styleVal: String?): Boolean {
+        if (styleVal.isNullOrBlank()) return false
+        return styleVal.startsWith("TOC", ignoreCase = true) ||
+            styleVal.equals("TableofFigures", ignoreCase = true) ||
+            styleVal.equals("TableofAuthorities", ignoreCase = true)
+    }
+
+    private fun hasDescendantElement(root: Element, localName: String): Boolean {
+        var child: Node? = root.firstChild
+        while (child != null) {
+            if (child is Element) {
+                if (child.localTagName() == localName || hasDescendantElement(child, localName)) {
+                    return true
+                }
+            }
+            child = child.nextSibling
+        }
+        return false
     }
 
     private fun parseTable(
@@ -871,20 +1211,89 @@ object DocxParser {
         val totalGridW = gridCols.sum()
         val colFractions = if (totalGridW > 0f) gridCols.map { it / totalGridW } else emptyList()
 
+        val tblShdHex = parseShadingFill(tblPr?.firstChildElement("shd"))
         val rows = ArrayList<List<List<WordBlock.Paragraph>>>()
+        val rowColSpans = ArrayList<List<Int>>()
+        val rowShadings = ArrayList<List<String?>>()
+        val deferredImages = ArrayList<WordBlock.Image>()
         for (tr in tblEl.childElements("tr")) {
+            val trShdHex = parseShadingFill(tr.firstChildElement("trPr")?.firstChildElement("shd"))
             val cells = ArrayList<List<WordBlock.Paragraph>>()
+            val spans = ArrayList<Int>()
+            val shadings = ArrayList<String?>()
             for (tc in tr.childElements("tc")) {
+                val tcPr = tc.firstChildElement("tcPr")
+                val span = tcPr?.firstChildElement("gridSpan")?.attrAnyNs("val")
+                    ?.toIntOrNull()?.coerceIn(1, 64) ?: 1
+                val cellShd = parseShadingFill(tcPr?.firstChildElement("shd")) ?: trShdHex ?: tblShdHex
+                val vMergeEl = tcPr?.firstChildElement("vMerge")
+                val isVMergeContinue = vMergeEl != null && vMergeEl.attrAnyNs("val") != "restart"
+
+                if (isVMergeContinue) {
+                    cells.add(listOf(WordBlock.Paragraph(emptyList())))
+                    spans.add(span)
+                    shadings.add(cellShd)
+                    continue
+                }
+
                 val cellBlocks = ArrayList<WordBlock>()
                 parseBodyChildren(tc, cellBlocks, media, parsedStyles, numbering, listCounters, contentWidthEmu)
-                val cellParagraphs = cellBlocks.filterIsInstance<WordBlock.Paragraph>()
+                val cellParagraphs = ArrayList<WordBlock.Paragraph>()
+                for (cb in cellBlocks) {
+                    when (cb) {
+                        is WordBlock.Paragraph -> cellParagraphs.add(cb)
+                        is WordBlock.Image -> deferredImages.add(cb)
+                        is WordBlock.Table -> {
+                            cb.rows.forEach { r ->
+                                val joined = r.joinToString(" | ") { cell -> cell.joinToString(" ") { it.plainText }.trim() }.trim()
+                                if (joined.isNotEmpty()) {
+                                    cellParagraphs.add(WordBlock.Paragraph(listOf(TextRun(joined))))
+                                }
+                            }
+                        }
+                        WordBlock.PageBreak -> Unit
+                    }
+                }
                 cells.add(cellParagraphs.ifEmpty { listOf(WordBlock.Paragraph(emptyList())) })
+                spans.add(span)
+                shadings.add(cellShd)
             }
-            if (cells.isNotEmpty()) rows.add(cells)
+            if (cells.isNotEmpty()) {
+                rows.add(cells)
+                rowColSpans.add(spans)
+                rowShadings.add(shadings)
+            }
         }
         if (rows.isNotEmpty()) {
-            outBlocks.add(WordBlock.Table(rows = rows, hasBorders = hasBorders, colWeightFractions = colFractions))
+            val hasMergedSpans = rowColSpans.any { r -> r.any { it > 1 } }
+            val hasCellShading = rowShadings.any { r -> r.any { it != null } }
+            outBlocks.add(
+                WordBlock.Table(
+                    rows = rows,
+                    hasBorders = hasBorders,
+                    colWeightFractions = colFractions,
+                    cellColSpans = if (hasMergedSpans) rowColSpans else emptyList(),
+                    cellShadingHex = if (hasCellShading) rowShadings else emptyList()
+                )
+            )
         }
+        outBlocks.addAll(deferredImages)
+    }
+
+    private fun parseShadingFill(shdEl: Element?): String? {
+        if (shdEl == null) return null
+        val fillHex = parseColorHex(shdEl.attrAnyNs("fill"))
+        if (fillHex != null && !fillHex.equals("#FFFFFF", ignoreCase = true)) {
+            return fillHex
+        }
+        val shdVal = shdEl.attrAnyNs("val")?.lowercase()
+        if (shdVal == "solid") {
+            val colorHex = parseColorHex(shdEl.attrAnyNs("color"))
+            if (colorHex != null && !colorHex.equals("#FFFFFF", ignoreCase = true)) {
+                return colorHex
+            }
+        }
+        return null
     }
 
     private fun parseTabStops(tabsEl: Element?): List<TabStop> {

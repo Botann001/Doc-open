@@ -533,8 +533,11 @@ object DocxWriter {
                 sb.appendLine("        <w:tc>")
                 sb.appendLine("          <w:tcPr>")
                 sb.appendLine("""            <w:tcW w:w="$cellTwips" w:type="dxa"/>""")
-                if (table.hasBorders && rIdx == 0) {
-                    sb.appendLine("""            <w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/>""")
+                val cellFill = table.cellShadingHex.getOrNull(rIdx)?.getOrNull(cIdx)
+                    ?.removePrefix("#")?.takeIf { it.length == 6 }
+                    ?: if (table.hasBorders && rIdx == 0 && table.cellShadingHex.isEmpty()) "EFF6FF" else null
+                if (cellFill != null) {
+                    sb.appendLine("""            <w:shd w:val="clear" w:color="auto" w:fill="$cellFill"/>""")
                 }
                 sb.appendLine("          </w:tcPr>")
                 if (cellParas.isEmpty()) {
