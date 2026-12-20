@@ -120,6 +120,39 @@ object DocumentFileOps {
         return result
     }
 
+    /**
+     * Menyalin file lokal yang sudah diverifikasi ke `filesDir/recent_cache` tanpa membaca ulang
+     * URI sementara (`content://`) dari aplikasi pengirim.
+     */
+    fun cacheEphemeralCopyFromFile(context: Context, sourceFile: File, displayName: String): File? {
+        if (!sourceFile.isFile || sourceFile.length() > MAX_RECENT_CACHE_FILE_BYTES) return null
+        val dir = File(context.filesDir, "recent_cache").apply { mkdirs() }
+        val safeName = sanitizeFileName(displayName).ifBlank { "Dokumen" }
+        val tempFile = File(dir, "tmp_${System.currentTimeMillis()}_$safeName")
+        val totalCopied = runCatching {
+            sourceFile.inputStream().use { ins ->
+                tempFile.outputStream().use { outs ->
+                    ins.copyTo(outs)
+                }
+            }
+        }.getOrDefault(-1L)
+
+        if (totalCopied < 0L) {
+            tempFile.delete()
+            return null
+        }
+
+        val finalFile = File(dir, "${totalCopied}_$safeName")
+        if (finalFile.exists() && finalFile != tempFile) {
+            finalFile.delete()
+        }
+        val moved = tempFile.renameTo(finalFile)
+        val result = if (moved) finalFile else tempFile
+        result.setLastModified(System.currentTimeMillis())
+        pruneOldest(dir, MAX_RECENT_CACHE)
+        return result
+    }
+
     /** Mencari salinan cache lokal berdasarkan nama & ukuran bila URI sementara lama sudah kedaluwarsa. */
     fun findCachedCopy(context: Context, displayName: String, expectedSize: Long): File? {
         val dir = File(context.filesDir, "recent_cache")

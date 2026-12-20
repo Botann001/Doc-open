@@ -22,6 +22,8 @@ import com.example.docopen.model.ParsedDocument
 import com.example.docopen.parser.DocumentLoader
 import dev.offlineoffice.office.OfficeClient
 import dev.offlineoffice.office.OfficeEngineAvailability
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,8 +36,11 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 
 sealed interface ViewerState {
@@ -99,6 +104,9 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
     private val _conversionState = MutableStateFlow(ConversionUiState())
     val conversionState: StateFlow<ConversionUiState> = _conversionState.asStateFlow()
 
+    private val tabsRestored = CompletableDeferred<Unit>()
+    private val tabsLock = Any()
+    private val tabsPersistMutex = Mutex()
     private var activeOfficeClient: OfficeClient? = null
     private var activeOfficeTabId: String? = null
     private var officeMonitorJob: Job? = null
@@ -135,9 +143,26 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
             samples.value = SampleDocumentsGenerator.ensureSamples(getApplication())
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val restored = tabStore.loadTabs()
-            tabStore.pruneOrphanRecoveryDirs(restored.map { it.id }.toSet())
-            _openTabs.value = restored
+            try {
+                val restored = tabStore.loadTabs()
+                val activeIds: Set<String>
+                synchronized(tabsLock) {
+                    val existing = _openTabs.value
+                    val merged = if (existing.isEmpty()) {
+                        restored
+                    } else {
+                        (existing + restored)
+                            .distinctBy { it.id }
+                            .sortedByDescending { it.lastActiveMillis }
+                            .take(DocumentTabStore.MAX_OPEN_TABS)
+                    }
+                    _openTabs.value = merged
+                    activeIds = merged.map { it.id }.toSet()
+                }
+                tabStore.pruneOrphanRecoveryDirs(activeIds)
+            } finally {
+                tabsRestored.complete(Unit)
+            }
         }
     }
 
@@ -190,8 +215,16 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
         _viewerState.value = ViewerState.Loading(meta.displayName)
 
         viewModelScope.launch {
-            runCatching {
-                val tabId = tabStore.newTabId()
+            tabsRestored.await()
+            val restoredMatch = _openTabs.value.firstOrNull { it.matchesSource(uri.toString(), null) }
+            if (restoredMatch != null && restoredMatch.recoveryFile.isFile) {
+                openTabInternal(restoredMatch.copy(lastActiveMillis = System.currentTimeMillis()), forceLightweight = false)
+                return@launch
+            }
+
+            val tabId = tabStore.reserveTabId()
+            var tabRegistered = false
+            try {
                 val hintType = DocumentLoader.detectTypeHint(meta.displayName, meta.mimeType)
                 val initialExt = meta.displayName.substringAfterLast('.', "").takeIf { it.isNotBlank() && it != meta.displayName }
                     ?: hintType?.extension
@@ -201,6 +234,9 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
                     val input = context.contentResolver.openInputStream(uri)
                         ?: throw IllegalStateException("Tidak dapat membuka file: ${meta.displayName}")
                     input.use { ins -> dest.outputStream().use { outs -> ins.copyTo(outs) } }
+                    if (!dest.isFile) {
+                        throw FileNotFoundException("File kerja dokumen tidak ditemukan: ${meta.displayName}")
+                    }
                     dest
                 }
                 val resolvedType = withContext(Dispatchers.IO) {
@@ -215,11 +251,17 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
                         if (recoveryFile.renameTo(renamed)) renamed else recoveryFile
                     }
                 }
+                if (resolvedType == DocumentType.PDF) {
+                    DocumentLoader.validatePdfFile(finalRecoveryFile)
+                } else if (!finalRecoveryFile.isFile) {
+                    throw FileNotFoundException("File kerja dokumen tidak ditemukan: ${meta.displayName}")
+                }
+                val finalSizeBytes = finalRecoveryFile.length()
 
                 val persisted = hasPersistedReadPermission(context, uri)
                 val cachedCopy = if (!persisted && uri.scheme == "content") {
                     withContext(Dispatchers.IO) {
-                        DocumentFileOps.cacheEphemeralCopy(context, uri, meta.displayName)
+                        DocumentFileOps.cacheEphemeralCopyFromFile(context, finalRecoveryFile, meta.displayName)
                     }
                 } else null
 
@@ -231,25 +273,35 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
                     sourceUriString = if (persisted) uri.toString() else null,
                     sourceFilePath = cachedCopy?.absolutePath,
                     recoveryFilePath = finalRecoveryFile.absolutePath,
-                    fileSizeBytes = finalRecoveryFile.length(),
+                    fileSizeBytes = finalSizeBytes,
                     isDirty = false,
                     lastActiveMillis = System.currentTimeMillis()
                 )
-                upsertTab(tab)
+                upsertTab(tab, persistAsync = false)
+                tabRegistered = true
+                persistCurrentTabs()
                 store.upsertRecent(
                     uriString = recentUriString,
                     fileName = meta.displayName,
                     documentType = resolvedType,
-                    fileSizeBytes = finalRecoveryFile.length()
+                    fileSizeBytes = finalSizeBytes
                 )
-                openTabInternal(tab, forceLightweight = false)
-            }.onFailure { err ->
+                openTabInternal(tab, forceLightweight = false, updateTabTimestamp = false)
+            } catch (err: CancellationException) {
+                if (!tabRegistered) {
+                    withContext(Dispatchers.IO) { tabStore.deleteRecoveryFor(tabId) }
+                }
+                throw err
+            } catch (err: Throwable) {
+                if (!tabRegistered) {
+                    withContext(Dispatchers.IO) { tabStore.deleteRecoveryFor(tabId) }
+                }
                 val fallbackCached = withContext(Dispatchers.IO) {
                     DocumentFileOps.findCachedCopy(context, meta.displayName, meta.sizeBytes)
                 }
                 if (fallbackCached != null) {
                     openLocalFile(fallbackCached, meta.displayName, recordInRecents = true)
-                    return@onFailure
+                    return@launch
                 }
                 val isExpiredGrant = DocumentFileOps.isEphemeralUriString(uri.toString()) ||
                     err is SecurityException ||
@@ -261,6 +313,8 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
                     err.localizedMessage ?: "Gagal membuka dokumen"
                 }
                 _viewerState.value = ViewerState.Error(fileName = meta.displayName, message = friendlyMsg)
+            } finally {
+                tabStore.releaseTabId(tabId)
             }
         }
     }
@@ -278,17 +332,32 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
 
         _viewerState.value = ViewerState.Loading(displayTitle)
         viewModelScope.launch {
-            runCatching {
+            tabsRestored.await()
+            val restoredMatch = _openTabs.value.firstOrNull { it.matchesSource(null, file.absolutePath) }
+            if (restoredMatch != null && restoredMatch.recoveryFile.isFile) {
+                openTabInternal(restoredMatch.copy(lastActiveMillis = System.currentTimeMillis()), forceLightweight = false)
+                return@launch
+            }
+
+            val tabId = tabStore.reserveTabId()
+            var tabRegistered = false
+            try {
                 val resolvedType = withContext(Dispatchers.IO) {
                     DocumentLoader.detectTypeFromFile(file, displayTitle, null)
                 } ?: throw IllegalArgumentException("Format file tidak dikenali: $displayTitle")
 
-                val tabId = tabStore.newTabId()
                 val recoveryFile = withContext(Dispatchers.IO) {
                     val dest = tabStore.recoveryFileFor(tabId, resolvedType.extension)
                     file.copyTo(dest, overwrite = true)
+                    if (!dest.isFile) {
+                        throw FileNotFoundException("File kerja dokumen tidak ditemukan: $displayTitle")
+                    }
                     dest
                 }
+                if (resolvedType == DocumentType.PDF) {
+                    DocumentLoader.validatePdfFile(recoveryFile)
+                }
+                val finalSizeBytes = recoveryFile.length()
 
                 val tab = OpenDocumentTab(
                     id = tabId,
@@ -297,25 +366,37 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
                     sourceUriString = null,
                     sourceFilePath = file.absolutePath,
                     recoveryFilePath = recoveryFile.absolutePath,
-                    fileSizeBytes = recoveryFile.length(),
+                    fileSizeBytes = finalSizeBytes,
                     isDirty = false,
                     lastActiveMillis = System.currentTimeMillis()
                 )
-                upsertTab(tab)
+                upsertTab(tab, persistAsync = false)
+                tabRegistered = true
+                persistCurrentTabs()
                 if (recordInRecents) {
                     store.upsertRecent(
                         uriString = Uri.fromFile(file).toString(),
                         fileName = displayTitle,
                         documentType = resolvedType,
-                        fileSizeBytes = recoveryFile.length()
+                        fileSizeBytes = finalSizeBytes
                     )
                 }
-                openTabInternal(tab, forceLightweight = false)
-            }.onFailure { err ->
+                openTabInternal(tab, forceLightweight = false, updateTabTimestamp = false)
+            } catch (err: CancellationException) {
+                if (!tabRegistered) {
+                    withContext(Dispatchers.IO) { tabStore.deleteRecoveryFor(tabId) }
+                }
+                throw err
+            } catch (err: Throwable) {
+                if (!tabRegistered) {
+                    withContext(Dispatchers.IO) { tabStore.deleteRecoveryFor(tabId) }
+                }
                 _viewerState.value = ViewerState.Error(
                     fileName = displayTitle,
                     message = err.localizedMessage ?: "Gagal membuka file"
                 )
+            } finally {
+                tabStore.releaseTabId(tabId)
             }
         }
     }
@@ -347,15 +428,17 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeTab(tabId: String) {
         viewModelScope.launch {
+            tabsRestored.await()
             if (activeOfficeTabId == tabId) {
                 checkpointAndCloseActiveOfficeClient(saveIfDirty = false)
             }
-            val remaining = _openTabs.value.filterNot { it.id == tabId }
-            _openTabs.value = remaining
+            val remaining = synchronized(tabsLock) {
+                _openTabs.value.filterNot { it.id == tabId }.also { _openTabs.value = it }
+            }
             withContext(Dispatchers.IO) {
                 tabStore.deleteRecoveryFor(tabId)
-                tabStore.saveTabs(remaining)
             }
+            persistCurrentTabs()
             val curReady = _viewerState.value as? ViewerState.Ready
             if (curReady?.tabId == tabId) {
                 val next = remaining.maxByOrNull { it.lastActiveMillis }
@@ -380,10 +463,16 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun openTabInternal(tab: OpenDocumentTab, forceLightweight: Boolean) {
+    private suspend fun openTabInternal(
+        tab: OpenDocumentTab,
+        forceLightweight: Boolean,
+        updateTabTimestamp: Boolean = true
+    ) {
         val context = getApplication<Application>()
         _viewerState.value = ViewerState.Loading(tab.displayName)
-        upsertTab(tab.copy(lastActiveMillis = System.currentTimeMillis()))
+        if (updateTabTimestamp) {
+            upsertTab(tab.copy(lastActiveMillis = System.currentTimeMillis()))
+        }
 
         // Tutup sesi Office sebelumnya (1 dokumen per proses :office) setelah menyimpan checkpoint
         checkpointAndCloseActiveOfficeClient(saveIfDirty = true)
@@ -591,28 +680,44 @@ class DocOpenViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun upsertTab(tab: OpenDocumentTab) {
-        val current = _openTabs.value.toMutableList()
-        val idx = current.indexOfFirst { it.id == tab.id }
-        if (idx >= 0) current[idx] = tab else current.add(0, tab)
-        val trimmed = if (current.size > DocumentTabStore.MAX_OPEN_TABS) {
-            val toDrop = current.filter { !it.isDirty && it.id != tab.id }
-                .minByOrNull { it.lastActiveMillis }
-            if (toDrop != null) {
-                current.remove(toDrop)
-                viewModelScope.launch(Dispatchers.IO) { tabStore.deleteRecoveryFor(toDrop.id) }
-            }
-            current.take(DocumentTabStore.MAX_OPEN_TABS)
-        } else current
-        _openTabs.value = trimmed
-        viewModelScope.launch(Dispatchers.IO) { tabStore.saveTabs(trimmed) }
+    private fun upsertTab(tab: OpenDocumentTab, persistAsync: Boolean = true) {
+        val droppedId: String?
+        synchronized(tabsLock) {
+            val current = _openTabs.value.toMutableList()
+            val idx = current.indexOfFirst { it.id == tab.id }
+            if (idx >= 0) current[idx] = tab else current.add(0, tab)
+            droppedId = if (current.size > DocumentTabStore.MAX_OPEN_TABS) {
+                val toDrop = current.filter { !it.isDirty && it.id != tab.id }
+                    .minByOrNull { it.lastActiveMillis }
+                toDrop?.also { current.remove(it) }?.id
+            } else null
+            _openTabs.value = current.take(DocumentTabStore.MAX_OPEN_TABS)
+        }
+        if (droppedId != null) {
+            viewModelScope.launch(Dispatchers.IO) { tabStore.deleteRecoveryFor(droppedId) }
+        }
+        if (persistAsync) {
+            viewModelScope.launch { persistCurrentTabs() }
+        }
     }
 
     private fun markTabDirty(tabId: String, dirty: Boolean) {
-        val updated = _openTabs.value.map { if (it.id == tabId) it.copy(isDirty = dirty) else it }
-        if (updated != _openTabs.value) {
-            _openTabs.value = updated
-            viewModelScope.launch(Dispatchers.IO) { tabStore.saveTabs(updated) }
+        val changed = synchronized(tabsLock) {
+            val updated = _openTabs.value.map { if (it.id == tabId) it.copy(isDirty = dirty) else it }
+            if (updated != _openTabs.value) {
+                _openTabs.value = updated
+                true
+            } else false
+        }
+        if (changed) {
+            viewModelScope.launch { persistCurrentTabs() }
+        }
+    }
+
+    private suspend fun persistCurrentTabs() {
+        tabsPersistMutex.withLock {
+            val snapshot = synchronized(tabsLock) { _openTabs.value }
+            withContext(Dispatchers.IO) { tabStore.saveTabs(snapshot) }
         }
     }
 

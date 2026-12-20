@@ -9,8 +9,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -78,5 +82,92 @@ class DocumentTabStoreTest {
         assertEquals(DocumentType.ODT, DocumentLoader.detectTypeFromFile(odtFile))
         assertTrue(DocumentType.ODT.isOfficeFormat)
         assertFalse(DocumentType.PDF.isOfficeFormat)
+    }
+
+    @Test
+    fun pruneOrphanRecoveryDirs_preservesReservedInFlightTabDir() {
+        val root = tempFolder.newFolder("race_files")
+        val store = DocumentTabStore(root)
+
+        val inFlightId = store.reserveTabId()
+        val inFlightFile = store.recoveryFileFor(inFlightId, "pdf")
+        inFlightFile.writeBytes("%PDF-1.4\n%%EOF".toByteArray(StandardCharsets.US_ASCII))
+
+        val orphanDir = store.recoveryDirFor("stale999")
+        File(orphanDir, "document.pdf").writeText("old")
+
+        // Sebelum inFlightId tersimpan ke open_tabs.json, pruning tidak boleh menghapusnya.
+        store.pruneOrphanRecoveryDirs(emptySet())
+        assertTrue(inFlightFile.isFile)
+        assertFalse(orphanDir.exists())
+
+        // Setelah dilepas dan tidak terdaftar di activeTabIds, folder boleh dibersihkan.
+        store.releaseTabId(inFlightId)
+        store.pruneOrphanRecoveryDirs(emptySet())
+        assertFalse(inFlightFile.exists())
+    }
+
+    @Test
+    fun saveTabs_concurrentWritesKeepValidJsonAndCleanTempFiles() {
+        val root = tempFolder.newFolder("concurrent_files")
+        val store = DocumentTabStore(root)
+        val tabId = store.newTabId()
+        val recFile = store.recoveryFileFor(tabId, "pdf")
+        recFile.writeBytes("%PDF-1.4\n%%EOF".toByteArray(StandardCharsets.US_ASCII))
+
+        val threads = 8
+        val executor = Executors.newFixedThreadPool(threads)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(threads)
+        try {
+            repeat(threads) { idx ->
+                executor.submit {
+                    start.await()
+                    repeat(15) { iter ->
+                        store.saveTabs(
+                            listOf(
+                                OpenDocumentTab(
+                                    id = tabId,
+                                    displayName = "FTI_${idx}_$iter.pdf",
+                                    documentType = DocumentType.PDF,
+                                    recoveryFilePath = recFile.absolutePath,
+                                    fileSizeBytes = recFile.length(),
+                                    lastActiveMillis = System.currentTimeMillis()
+                                )
+                            )
+                        )
+                    }
+                    done.countDown()
+                }
+            }
+            start.countDown()
+            assertTrue(done.await(15, TimeUnit.SECONDS))
+        } finally {
+            executor.shutdownNow()
+        }
+
+        val loaded = store.loadTabs()
+        assertEquals(1, loaded.size)
+        assertEquals(tabId, loaded[0].id)
+        val leftovers = root.listFiles()?.filter { it.name.endsWith(".tmp") }.orEmpty()
+        assertTrue("Leftover temp files: $leftovers", leftovers.isEmpty())
+    }
+
+    @Test(expected = FileNotFoundException::class)
+    fun documentLoader_detectTypeFromFileRejectsMissingPdfInsteadOfUsingHint() {
+        val missing = File(tempFolder.root, "FTI.pdf")
+        DocumentLoader.detectTypeFromFile(missing, "FTI.pdf", "application/pdf")
+    }
+
+    @Test(expected = FileNotFoundException::class)
+    fun documentLoader_validatePdfFileRejectsMissingFile() {
+        val missing = File(tempFolder.root, "hilang.pdf")
+        DocumentLoader.validatePdfFile(missing)
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun documentLoader_validatePdfFileRejectsEmptyFile() {
+        val empty = tempFolder.newFile("kosong.pdf")
+        DocumentLoader.validatePdfFile(empty)
     }
 }

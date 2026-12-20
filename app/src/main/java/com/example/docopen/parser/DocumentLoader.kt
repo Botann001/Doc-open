@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.InputStream
 import java.util.zip.ZipInputStream
 
@@ -86,8 +87,12 @@ object DocumentLoader {
     }
 
     suspend fun loadFromFile(context: Context, file: File): ParsedDocument = withContext(Dispatchers.IO) {
+        if (!file.isFile) {
+            throw FileNotFoundException("File dokumen tidak ditemukan: ${file.name}")
+        }
         val hintType = detectTypeHint(file.name, null)
         if (hintType == DocumentType.PDF) {
+            validatePdfFile(file)
             return@withContext ParsedDocument.Pdf(
                 fileName = file.name,
                 documentType = DocumentType.PDF,
@@ -99,6 +104,7 @@ object DocumentLoader {
         val resolvedType = detectTypeFromBytes(bytes, hintType)
             ?: throw IllegalArgumentException("Format file tidak dikenali: ${file.name}")
         if (resolvedType == DocumentType.PDF) {
+            validatePdfFile(file)
             return@withContext ParsedDocument.Pdf(
                 fileName = file.name,
                 documentType = DocumentType.PDF,
@@ -107,6 +113,15 @@ object DocumentLoader {
             )
         }
         parseBytes(file.name, resolvedType, bytes)
+    }
+
+    internal fun validatePdfFile(file: File) {
+        if (!file.isFile) {
+            throw FileNotFoundException("File PDF tidak ditemukan: ${file.name}")
+        }
+        if (file.length() == 0L) {
+            throw IllegalStateException("File PDF kosong: ${file.name}")
+        }
     }
 
     fun parseBytes(fileName: String, type: DocumentType, bytes: ByteArray): ParsedDocument {
@@ -138,6 +153,9 @@ object DocumentLoader {
      * tanpa perlu memuat file besar ke RAM.
      */
     fun detectTypeFromFile(file: File, displayName: String? = null, mimeType: String? = null): DocumentType? {
+        if (!file.isFile) {
+            throw FileNotFoundException("File dokumen tidak ditemukan: ${displayName ?: file.name}")
+        }
         val hint = detectTypeHint(displayName ?: file.name, mimeType)
         val header = runCatching {
             file.inputStream().use { ins ->

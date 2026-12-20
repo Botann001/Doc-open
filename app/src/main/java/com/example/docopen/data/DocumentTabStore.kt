@@ -41,32 +41,50 @@ class DocumentTabStore(private val rootDir: File) {
 
     constructor(context: Context) : this(context.filesDir)
 
+    private val ioLock = Any()
+    private val protectedTabIds = mutableSetOf<String>()
     private val indexFile: File = File(rootDir, "open_tabs.json")
     private val recoveryRoot: File = File(rootDir, "recovery")
 
-    fun loadTabs(): List<OpenDocumentTab> {
+    fun loadTabs(): List<OpenDocumentTab> = synchronized(ioLock) {
         if (!indexFile.isFile) return emptyList()
         val raw = runCatching { indexFile.readText(Charsets.UTF_8) }.getOrNull() ?: return emptyList()
         return deserializeTabs(raw).filter { it.recoveryFile.isFile }
     }
 
-    fun saveTabs(tabs: List<OpenDocumentTab>) {
+    fun saveTabs(tabs: List<OpenDocumentTab>) = synchronized(ioLock) {
         val trimmed = tabs.take(MAX_OPEN_TABS)
         val json = serializeTabs(trimmed)
         runCatching {
-            val tmp = File(rootDir, "open_tabs.json.tmp")
-            FileOutputStream(tmp, false).use { fos ->
-                fos.write(json.toByteArray(Charsets.UTF_8))
-                fos.fd.sync()
-            }
-            if (!tmp.renameTo(indexFile)) {
-                tmp.copyTo(indexFile, overwrite = true)
-                tmp.delete()
+            rootDir.mkdirs()
+            val tmp = File.createTempFile("open_tabs_", ".tmp", rootDir)
+            try {
+                FileOutputStream(tmp, false).use { fos ->
+                    fos.write(json.toByteArray(Charsets.UTF_8))
+                    fos.fd.sync()
+                }
+                if (!tmp.renameTo(indexFile)) {
+                    tmp.copyTo(indexFile, overwrite = true)
+                    tmp.delete()
+                }
+            } finally {
+                if (tmp.exists()) tmp.delete()
             }
         }
     }
 
     fun newTabId(): String = UUID.randomUUID().toString().replace("-", "").take(12)
+
+    /** Mengalokasikan ID tab dan menandainya sedang aktif dibuat agar tidak ikut terhapus oleh pruning. */
+    fun reserveTabId(): String = synchronized(ioLock) {
+        val id = newTabId()
+        protectedTabIds.add(id)
+        id
+    }
+
+    fun releaseTabId(tabId: String) = synchronized(ioLock) {
+        protectedTabIds.remove(tabId)
+    }
 
     fun recoveryDirFor(tabId: String): File = File(recoveryRoot, tabId).apply { mkdirs() }
 
@@ -75,14 +93,15 @@ class DocumentTabStore(private val rootDir: File) {
         return File(recoveryDirFor(tabId), "document.$cleanExt")
     }
 
-    fun deleteRecoveryFor(tabId: String) {
+    fun deleteRecoveryFor(tabId: String) = synchronized(ioLock) {
         runCatching { File(recoveryRoot, tabId).deleteRecursively() }
     }
 
-    fun pruneOrphanRecoveryDirs(activeTabIds: Set<String>) {
+    fun pruneOrphanRecoveryDirs(activeTabIds: Set<String>) = synchronized(ioLock) {
         val dirs = recoveryRoot.listFiles() ?: return
+        val keep = activeTabIds + protectedTabIds
         for (dir in dirs) {
-            if (dir.isDirectory && dir.name !in activeTabIds) {
+            if (dir.isDirectory && dir.name !in keep) {
                 runCatching { dir.deleteRecursively() }
             }
         }
